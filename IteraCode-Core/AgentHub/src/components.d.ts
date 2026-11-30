@@ -7,8 +7,20 @@ export {}
 
 declare module 'vue' {
   export interface GlobalComponents {
+    ArtifactTable: typeof import('./components/reverse/ArtifactTable.vue')['default']
     BasicAside: typeof import('./components/BasicAside.vue')['default']
+    DatasourceDetailDrawer: typeof import('./components/DatasourceDetailDrawer.vue')['default']
+    DataSourcePicker: typeof import('./components/DataSourcePicker.vue')['default']
+    DsHealthBadge: typeof import('./components/DsHealthBadge.vue')['default']
+    KnowledgeSearchPanel: typeof import('./components/KnowledgeSearchPanel.vue')['default']
+    ReceiptBadge: typeof import('./components/reverse/ReceiptBadge.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    SourceBrowserDialog: typeof import('./components/reverse/SourceBrowserDialog.vue')['default']
+    StageTimeline: typeof import('./components/reverse/StageTimeline.vue')['default']
+    TableSchemaTree: typeof import('./components/TableSchemaTree.vue')['default']
+    TaskProgressDrawer: typeof import('./components/TaskProgressDrawer.vue')['default']
+    ToolCallPanel: typeof import('./components/reverse/ToolCallPanel.vue')['default']
+    WhitelistEditor: typeof import('./components/WhitelistEditor.vue')['default']
   }
 }

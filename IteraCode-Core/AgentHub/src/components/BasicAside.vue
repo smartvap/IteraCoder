@@ -10,7 +10,7 @@
     >
       <div class="menu-header" :style="{ backgroundColor: menuBgColor }">
         <img v-show="!collapsed" class="aside-logo" src="/icon.png" alt="logo" />
-        <h1 v-show="!collapsed">智研协同平台</h1>
+        <h1 v-show="!collapsed">智能维护平台</h1>
         <img v-show="collapsed" class="aside-logo-collapsed" src="/icon.png" alt="logo" />
       </div>
       <el-divider v-show="!collapsed" />

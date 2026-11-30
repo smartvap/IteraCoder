@@ -127,7 +127,7 @@ const currentTitle = computed(() => {
     return undefined
   }
   const desc = findDesc(routes)
-  return desc ? i18n.global.t(desc) : "智研协同平台"
+  return desc ? i18n.global.t(desc) : "智能维护平台"
 })
 
 function toggleAside() {

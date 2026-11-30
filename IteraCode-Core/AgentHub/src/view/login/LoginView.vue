@@ -4,7 +4,7 @@
     <div v-if="!appStore.isLoggedIn && !showLogin" class="login-card">
       <div class="login-header">
         <img class="login-logo" src="/icon.png" alt="logo" />
-        <h2>智研协同平台</h2>
+        <h2>智能维护平台</h2>
       </div>
       <div class="login-entry">
         <el-button type="primary" size="large" class="btn-block" @click="showLogin = true">
@@ -22,7 +22,7 @@
     <div v-else-if="!appStore.isLoggedIn" class="login-card">
       <div class="login-header">
         <img class="login-logo" src="/icon.png" alt="logo" />
-        <h2>智研协同平台</h2>
+        <h2>智能维护平台</h2>
       </div>
 
       <el-form
@@ -82,7 +82,7 @@
     <div v-else-if="appStore.skipLogin" class="login-card">
       <div class="login-header">
         <img class="login-logo" src="/icon.png" alt="logo" />
-        <h2>智研协同平台</h2>
+        <h2>智能维护平台</h2>
       </div>
       <div class="login-entry">
         <el-button type="primary" size="large" class="btn-block" @click="handleGuestToLogin">
@@ -95,7 +95,7 @@
     <div v-else class="login-card">
       <div class="login-header">
         <img class="login-logo" src="/icon.png" alt="logo" />
-        <h2>智研协同平台</h2>
+        <h2>智能维护平台</h2>
         <p class="subtitle">{{ appStore.username }}，欢迎回来</p>
       </div>
       <div class="login-entry" style="text-align: center;">
