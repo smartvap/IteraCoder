@@ -3,14 +3,19 @@ package com.agenthub.ai.rcagent.engine.controller;
 import com.agenthub.ai.base.annotation.Loggable;
 import com.agenthub.ai.base.common.ApplicationConstant;
 import com.agenthub.ai.base.common.BaseResponse;
+import com.agenthub.ai.base.common.ErrorCode;
 import com.agenthub.ai.base.common.PageResult;
 import com.agenthub.ai.base.common.ResultUtils;
+import com.agenthub.ai.base.exception.BusinessException;
+import com.agenthub.ai.base.exception.ThrowUtils;
+import com.agenthub.ai.rcagent.engine.constant.RcaWorkflowKeys;
 import com.agenthub.ai.rcagent.engine.dto.RcaFeedbackRequest;
 import com.agenthub.ai.rcagent.engine.dto.RcaSessionQueryDTO;
 import com.agenthub.ai.rcagent.engine.dto.RcaSourceResolveRequest;
 import com.agenthub.ai.rcagent.engine.dto.RcaWorkflowResumeRequest;
 import com.agenthub.ai.rcagent.engine.dto.RcaWorkflowStartRequest;
 import com.agenthub.ai.rcagent.engine.service.RcaWorkflowService;
+import com.agenthub.ai.rcagent.engine.support.RcaReviewPermission;
 import com.agenthub.ai.rcagent.engine.support.RcaSourceGroupService;
 import com.agenthub.ai.rcagent.engine.vo.RcaSourceGroupVO;
 import com.agenthub.ai.rcagent.engine.vo.RcaSourceResolveVO;
@@ -46,12 +51,14 @@ public class RcaWorkflowController {
     private final RcaWorkflowService rcaWorkflowService;
     private final WorkflowEventBus eventBus;
     private final RcaSourceGroupService rcaSourceGroupService;
+    private final RcaReviewPermission reviewPermission;
 
     @Value("${spring.mvc.async.request-timeout:900000}")
     private long sseTimeoutMs;
 
     public RcaWorkflowController(RcaWorkflowService rcaWorkflowService, WorkflowEventBus eventBus,
-            RcaSourceGroupService rcaSourceGroupService) {
+            RcaSourceGroupService rcaSourceGroupService, RcaReviewPermission reviewPermission) {
+        this.reviewPermission = reviewPermission;
         this.rcaWorkflowService = rcaWorkflowService;
         this.eventBus = eventBus;
         this.rcaSourceGroupService = rcaSourceGroupService;
@@ -93,6 +100,9 @@ public class RcaWorkflowController {
     @PostMapping("/resume")
     @Loggable("RCAgent 审核恢复")
     public BaseResponse<RcaWorkflowResultVO> resume(@RequestBody RcaWorkflowResumeRequest request) {
+        // 审核决策是唯一的放行口子：无审核权限直接 40101，不允许靠猜 threadId 提交审批
+        ThrowUtils.throwIf(!reviewPermission.canReview(),
+                new BusinessException(ErrorCode.NO_AUTH_ERROR, "无审核权限（40101）"));
         log.info("RCAgent 恢复会话: threadId={}, decision={}", request.getThreadId(),
                 request.getReviewDecision());
         return ResultUtils.success(rcaWorkflowService.resume(
@@ -104,8 +114,11 @@ public class RcaWorkflowController {
     @Operation(summary = "查询会话状态", description = "查询会话状态/进度/结果摘要/审核信息；审核内容在 WAITING_REVIEW 态经审核通道返回，其余状态脱敏")
     @GetMapping("/state/{threadId}")
     public BaseResponse<RcaWorkflowResultVO> getState(@PathVariable String threadId) {
-        // TODO(module-010 真实 RBAC)：此处应校验当前登录用户对会话/审核内容的权限，越权返回 40101
-        return ResultUtils.success(rcaWorkflowService.getState(threadId));
+        RcaWorkflowResultVO vo = rcaWorkflowService.getState(threadId);
+        if (!reviewPermission.canReview()) {
+            maskReviewContent(vo);
+        }
+        return ResultUtils.success(vo);
     }
 
     @Operation(summary = "从 checkpoint 恢复", description = "失败/中断后从 checkpoint 续跑（WAITING_REVIEW 状态禁止 recover）")
@@ -140,6 +153,10 @@ public class RcaWorkflowController {
                     WorkflowEventBus.Event event = eventBus.subscribe(threadId, 5000);
                     if (event != null) {
                         if (event.epoch() != connectionEpoch) {
+                            continue;
+                        }
+                        // 审核原文仅审核角色可见：无权限时直接跳过该事件（其余进度事件照常）
+                        if (RcaWorkflowKeys.REVIEW_CONTENT.equals(event.key()) && !reviewPermission.canReview()) {
                             continue;
                         }
                         if (completed.get()) break;
@@ -192,5 +209,17 @@ public class RcaWorkflowController {
         log.info("RCAgent 反馈: threadId={}, feedbackType={}", request.getThreadId(), request.getFeedbackType());
         return ResultUtils.success(rcaWorkflowService.recordFeedback(
                 request.getThreadId(), request.getFeedbackType(), request.getComment()));
+    }
+
+    /** 无审核权限时把审核原文替换为占位：状态/进度照常返回，不影响普通用户使用 */
+    private static void maskReviewContent(RcaWorkflowResultVO vo) {
+        Map<String, Object> state = vo == null ? null : vo.getState();
+        if (state == null || !state.containsKey(RcaWorkflowKeys.REVIEW_CONTENT)) {
+            return;
+        }
+        Object content = state.get(RcaWorkflowKeys.REVIEW_CONTENT);
+        int length = content instanceof String s ? s.length() : 0;
+        state.put(RcaWorkflowKeys.REVIEW_CONTENT,
+                "[review_content 已脱敏：无审核权限，原文长度 " + length + "]");
     }
 }

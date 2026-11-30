@@ -144,7 +144,14 @@ public class DsHealthCheckService {
         try {
             password = placeholderResolver.resolvePasswordRef(config.getReadonlyPasswordRef());
         } catch (DbAccessException e) {
-            throw new BusinessException(DsErrorCode.CONNECTION_FAILED, "数据源未就绪：只读密码未配置");
+            // 区分两种原因（旧实现把二者压成「只读密码未配置」，引用明明写了却报未配置会误导排查）：
+            // 引用为空 = 真的没配；引用非空仍失败 = 环境变量没注入或引用格式非法。
+            // 只输出分类，不拼接变量名/异常原文（沿用凭据禁出约定）。
+            String ref = config.getReadonlyPasswordRef();
+            String reason = ref == null || ref.isBlank()
+                    ? "数据源未就绪：只读密码未配置"
+                    : "数据源未就绪：密码引用无法解析（环境变量未注入或引用格式非法）";
+            throw new BusinessException(DsErrorCode.CONNECTION_FAILED, reason);
         }
         DsConfigHealthAdapter.HealthProbeParam param = DsConfigHealthAdapter.HealthProbeParam.builder()
                 .dsId(dsId)

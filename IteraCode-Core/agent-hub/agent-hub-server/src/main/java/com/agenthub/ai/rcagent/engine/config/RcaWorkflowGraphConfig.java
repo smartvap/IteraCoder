@@ -176,7 +176,9 @@ public class RcaWorkflowGraphConfig {
             @Autowired(required = false) CrossSourceMetadataAggregator crossSourceMetadataAggregator,
             @Autowired(required = false) CrossSourceSqlGuardAdapter crossSourceSqlGuardAdapter,
             @Autowired(required = false) CrossSourcePlanViewAdapter crossSourcePlanViewAdapter,
-            @Autowired(required = false) CrossSourceExecutionService crossSourceExecutionService)
+            @Autowired(required = false) CrossSourceExecutionService crossSourceExecutionService,
+            @Autowired(required = false)
+            com.agenthub.ai.rcagent.attribution.service.AttributionService attributionService)
             throws GraphStateException {
 
         ChatModel intentModel = getOrFallback(chatModels, intentModelName);
@@ -249,7 +251,11 @@ public class RcaWorkflowGraphConfig {
                     // module-003 跨源 5 键（附加键，须注册 ReplaceStrategy）
                     RcaWorkflowKeys.JOIN_HINT, RcaWorkflowKeys.JOIN_PLAN,
                     RcaWorkflowKeys.SOURCE_QUERY_PLANS, RcaWorkflowKeys.SOURCE_QUERY_RESULTS,
-                    RcaWorkflowKeys.CROSS_SOURCE_NOTE
+                    RcaWorkflowKeys.CROSS_SOURCE_NOTE,
+                    // 规划结构化要素（供归因建任务；附加键，须注册 ReplaceStrategy）
+                    RcaWorkflowKeys.PLAN_METRIC, RcaWorkflowKeys.PLAN_CURRENT_START,
+                    RcaWorkflowKeys.PLAN_CURRENT_END, RcaWorkflowKeys.PLAN_BASE_START,
+                    RcaWorkflowKeys.PLAN_BASE_END, RcaWorkflowKeys.PLAN_DIMENSIONS
             }) {
                 strategies.put(key, new ReplaceStrategy());
             }
@@ -303,7 +309,7 @@ public class RcaWorkflowGraphConfig {
         graph.addNode(RCA_RESULT_CHECK_NODE,
                 node_async(new RcaResultCheckNode(eventBus)));
         graph.addNode(RCA_ATTRIBUTION_NODE,
-                node_async(new RcaAttributionNode(eventBus)));
+                node_async(new RcaAttributionNode(eventBus, attributionService)));
         graph.addNode(RCA_FEEDBACK_NODE,
                 node_async(new RcaFeedbackNode(eventBus)));
 
@@ -438,7 +444,11 @@ public class RcaWorkflowGraphConfig {
                         case "APPROVED" -> cross ? "approved_cross" : "approved";
                         case "SENT_BACK" -> cross ? "sent_back_cross" : "sent_back";
                         case "TERMINATED" -> "terminated";
-                        default -> "terminated";
+                        default -> {
+                            // 决策缺失/未知（如 checkpoint 被外部改写）：按 TERMINATED 收尾，但要留痕
+                            log.warn("RCAgent 审核决策不可识别（decision='{}'），按 TERMINATED 收尾", decision);
+                            yield "terminated";
+                        }
                     };
                 }),
                 Map.of(

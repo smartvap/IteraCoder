@@ -1,16 +1,54 @@
 server:
-  port: 8989
+  port: 8980
   max-http-request-header-size: 32KB
 
 spring:
   profiles:
-    active: dev
+    active: local
   servlet:
     multipart:
       max-file-size: 20MB        # llm-wiki知识库单文件上传上限
       max-request-size: 20MB      # llm-wiki知识库单次请求总上限
 
 agenthub:
+  # ---------------------------------------------------------------
+  # 逆向工程 Agent（详见 docs/reverse-agent/）
+  # 注意：sandbox 内存/超时与 workflow 代码生成场景完全独立，
+  #       逆向解析 18 万级源码文件需要 3GB 左右内存。
+  # ---------------------------------------------------------------
+  reverse:
+    enabled: true
+    image-name: "agent-hub/reverse:latest"
+    work-root: "D:\\agenthub-reverse"          # 与 code-storage-path 分盘
+    allowed-source-roots:                      # 部署包只允许在这些目录下
+      - "D:\\upload"
+    max-concurrent-jobs: 1
+    min-free-disk-gb: 10
+    # 【新增 2026-11-30】B-04 Runner：创建后自动执行 + 流水线脚本（上游 pipeline-python 交付物）
+    auto-run: true
+    stage-timeout-minutes: 60                  # 单阶段超时（分钟），超时销毁进程树置 FAILED
+    pipeline-script: "D:\\work\\CRM\\reverse-crm\\tools\\run_pipeline.py"
+    python-executable: python
+    sandbox:
+      memory-mb: 3072
+      cpu-limit: 2.0
+      network-enabled: false                   # 反编译不需要外网
+    timeout:
+      extracting: 600                          # 10 分钟
+      decompiling: 5400                        # 90 分钟
+      indexing: 1800
+      graphing: 600
+      validating: 600
+      rendering: 1200
+    artifact:
+      retain-days: 7
+      oss-enabled: false
+      oss-bucket: ""
+      inline-source-max-classes: 300           # 超过则不内联源码（控制体积）
+    slim:
+      per-package: 0                           # >0 时额外产出精简演示版
+      cap: 60
+
   workflow:
     saver-type: mysql  # 工作流状态存储: memory / mysql / redis
     model-roles:                     # 固定角色 → 模型名映射（需与 spring.ai.models 中某个 name 一致）
@@ -54,6 +92,10 @@ agenthub:
     user-secret-key: agent_jwt_secret_key_for_user_access_256_bits_required
     user-ttl: 7200000
     user-token-name: authorization
+    # 认证开关：false=免登录（不校验 token，固定用户，内网/演示直连）；true=登录用户权限（必须携带有效 token，否则 401）
+    enabled: false
+    # 免登录模式下使用的固定用户 id（仅作审计/审核人标识，不校验是否存在于 tb_user）
+    fixed-user-id: 1522022
   # attribution 归因（默认阈值/上限见 AttributionProperties，可不配）
   attribution:
     review:
@@ -67,6 +109,9 @@ agenthub:
   # RCAgent 查数归因工作流（rd 平行实例，独立 saver 与模型角色；缺省回退主模型）
   rcagent:
     saver-type: mysql                 # 会话状态存储: memory / mysql / redis（checkpoint 按 thread_name 与 rd 隔离）
+    rbac:                             # 审核权限（占位鉴权阶段的轻量 RBAC）
+      enabled: false                  # false=保持现状（不校验审核身份）；true=仅白名单可看审核原文/提交审核决策
+      reviewer-user-ids: []           # 白名单；enabled=true 且为空 = fail-closed（一律 40101）
     model-roles:                      # 固定角色 → 模型名映射（需与 spring.ai.models 中某个 name 一致；不配则回退主模型）
       intent: qwen3:8b-q4_K_M         # 意图识别
       sql-plan: qwen3:8b-q4_K_M       # SQL 规划
@@ -87,6 +132,18 @@ agenthub:
       source-sql-max-len: 20000       # 单源 SQL 截断（与既有 sql_generate 截断一致）
       note-max-len: 500               # cross_source_note 截断
       key-literal-max-len: 64         # 下推字面量（字符串）长度上限，超出剔除该 key
+
+sqlchat:
+  # 数据源密码密文的加密密钥（对应 BR-002「密码不落明文」）。必须显式配置：
+  # 为空或仍为内置默认值会拒绝启动（SqlChatCryptoKeyGate）。
+  # 本地由启动脚本注入 SQLCHAT_CRYPTO_KEY，生产由部署环境注入；换密码需重录数据源密码。
+  crypto-key: ${SQLCHAT_CRYPTO_KEY:}
+  # 两阶段选表：先按知识库/词元检索缩到 top-k，再让模型从中定位，只把命中表的 DDL 发给 SQL 生成模型。
+  # 目的：大库（如营业库 8,701 张表）下，既不让全量 schema 撑爆上下文，也不让全量表名清单撑爆定位 prompt。
+  table-select:
+    enabled: true                     # false → 退回纯检索排序（一键回滚，零额外模型调用）
+    top-k: 30                         # 交给模型挑选的候选表上限
+    max-pick: 5                       # 模型最多定位几张
 
 logging:
   level:

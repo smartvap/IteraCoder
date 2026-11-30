@@ -81,6 +81,11 @@ public class KbChangeDetectService {
     public ChangeDetectResultVO detectChanges(String dsId, String evidence) {
         DsConfigView config = resolveDsConfig(dsId);
         DbType dbType = DbType.parse(config.getDbType());
+        if (dbType == null) {
+            // DbType.parse 对空/未知返回 null，直接传下去只会在 provider 注册表里抛 NPE/难懂错误
+            throw new BusinessException(KbCrawlerConstant.PROVIDER_DIALECT_UNAVAILABLE,
+                    "数据源未配置可识别的库类型: " + config.getDbType());
+        }
         MetadataProvider provider = resolveProvider(dbType);
 
         // 候选库集合：spaceNames 非空按多库逐库比对（各库独立 diff）；否则回落 spaceName 单库（兼容旧行为）

@@ -165,7 +165,7 @@ public class CrossSourceExecutionService {
         }
         long probeStart = System.currentTimeMillis();
         GuardedQueryResult probeGuarded = guardAdapter.execute(probeSql.getDsId(), probeSql.getSqlText(),
-                probeRowLimit, needsApproval(probeRisk), threadId);
+                probeRowLimit, needsApproval(probeRisk, reviewDecision), threadId);
         SourceQueryResult probeResult = toSourceResult(probeSql, probeGuarded, probeRisk,
                 System.currentTimeMillis() - probeStart, false, 0, 0);
         if (!probeResult.isSuccess()) {
@@ -199,7 +199,7 @@ public class CrossSourceExecutionService {
             }
             long shardStart = System.currentTimeMillis();
             GuardedQueryResult guarded = guardAdapter.execute(targetSql.getDsId(), sql, targetRowLimit,
-                    needsApproval(shardRisk), threadId);
+                    needsApproval(shardRisk, reviewDecision), threadId);
             targetCostMs += System.currentTimeMillis() - shardStart;
             QueryResult queryResult = guarded == null ? null : guarded.getResult();
             if (guarded == null || !Boolean.TRUE.equals(guarded.getExecuted()) || queryResult == null) {
@@ -486,8 +486,13 @@ public class CrossSourceExecutionService {
         return "BLOCK".equals(risk);
     }
 
-    private static boolean needsApproval(String risk) {
-        return "MEDIUM".equals(risk) || "HIGH".equals(risk);
+    /**
+     * MED/HIGH 需人工放行。
+     * <p>{@code requireManualApproval=true} 的语义是「已人工放行」，所以必须同时满足
+     * 审核决策 APPROVED——只看风险等级等于无条件冒充已放行（与单源执行节点同一口径）。</p>
+     */
+    private static boolean needsApproval(String risk, String reviewDecision) {
+        return ("MEDIUM".equals(risk) || "HIGH".equals(risk)) && "APPROVED".equals(reviewDecision);
     }
 
     private static String blockReason(int sourceIndex) {

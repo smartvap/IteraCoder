@@ -17,6 +17,7 @@ import com.agenthub.ai.rcagent.kb.entity.KbKnowledgeRow;
 import com.agenthub.ai.rcagent.kb.entity.KbSqlTemplate;
 import com.agenthub.ai.rcagent.kb.mapper.KbBizLinkMapper;
 import com.agenthub.ai.rcagent.kb.mapper.KbColumnMapper;
+import com.agenthub.ai.rcagent.kb.mapper.KbConfidenceSignalMapper;
 import com.agenthub.ai.rcagent.kb.mapper.KbSqlTemplateMapper;
 import com.agenthub.ai.rcagent.kb.support.KbKnowledgeRowRouter;
 import com.agenthub.ai.rcagent.kb.vo.KbConfidenceConfirmVO;
@@ -44,8 +45,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>结构变更：引用对象 confidence*0.5 → needs_review</li>
  * </ul>
  *
- * <p>signal_key 幂等使用进程内 ConcurrentHashMap 去重（MVP 单实例内存幂等表），
- * 多实例部署时由调用方保证 signal_key 唯一或扩展持久化幂等表。</p>
+ * <p>signal_key 幂等落库到 kb_confidence_signal（唯一键 + INSERT IGNORE），跨实例/重启均生效；
+ * 该表不可用时（未建表/库不可达）降级为进程内 ConcurrentHashMap 去重，保证单实例内不重复加减分。</p>
  */
 @Slf4j
 @Service
@@ -55,7 +56,7 @@ public class KbConfidenceService {
     private static final BigDecimal HALF = new BigDecimal("0.500");
     private static final BigDecimal STEP = new BigDecimal("0.050");
 
-    /** signal_key 幂等去重集合：key = ds_id|type|object_id|signal_key */
+    /** signal_key 幂等去重集合（仅幂等表不可用时的降级手段）：key = ds_id|type|object_id|signal_key */
     private final Set<String> signalKeys = ConcurrentHashMap.newKeySet();
 
     private final KbKnowledgeRowRouter rowRouter;
@@ -63,24 +64,40 @@ public class KbConfidenceService {
     private final KbBizLinkMapper bizLinkMapper;
     private final KbColumnMapper columnMapper;
     private final KbReviewService reviewService;
+    private final KbConfidenceSignalMapper signalMapper;
 
     public KbConfidenceService(KbKnowledgeRowRouter rowRouter,
                                KbSqlTemplateMapper sqlTemplateMapper,
                                KbBizLinkMapper bizLinkMapper,
                                KbColumnMapper columnMapper,
-                               KbReviewService reviewService) {
+                               KbReviewService reviewService,
+                               KbConfidenceSignalMapper signalMapper) {
         this.rowRouter = rowRouter;
         this.sqlTemplateMapper = sqlTemplateMapper;
         this.bizLinkMapper = bizLinkMapper;
         this.columnMapper = columnMapper;
         this.reviewService = reviewService;
+        this.signalMapper = signalMapper;
+    }
+
+    /**
+     * 信号是否重复（幂等判定）。
+     * <p>以 kb_confidence_signal 唯一键为准；表缺失/库不可达时降级进程内去重，避免因幂等表不可用
+     * 直接让反馈/置信度链路整体失败。</p>
+     */
+    boolean isDuplicateSignal(String dsId, KbTargetObjectType type, Long objectId, String signalKey) {
+        try {
+            return signalMapper.insertIgnore(dsId, type.getValue(), objectId, signalKey) == 0;
+        } catch (Exception e) {
+            log.warn("kb confidence: 幂等表 kb_confidence_signal 不可用，降级进程内去重: {}", e.getMessage());
+            return !signalKeys.add(dedupeKey(dsId, type.getValue(), objectId, signalKey));
+        }
     }
 
     /** 接口16 正面信号 */
     public KbConfidencePositiveVO positive(KbConfidenceSignalDTO dto) {
         KbTargetObjectType type = validateCommon(dto);
-        String dedupeKey = dedupeKey(dto.getDsId(), type.getValue(), dto.getObjectId(), dto.getSignalKey());
-        boolean duplicate = !signalKeys.add(dedupeKey);
+        boolean duplicate = isDuplicateSignal(dto.getDsId(), type, dto.getObjectId(), dto.getSignalKey());
 
         KbKnowledgeRow row = rowRouter.selectByDsAndId(dto.getDsId(), type, dto.getObjectId());
         BigDecimal oldC = row.getConfidence() == null ? new BigDecimal("0.600") : row.getConfidence();
@@ -111,8 +128,7 @@ public class KbConfidenceService {
     /** 接口17 负面信号 */
     public KbConfidenceNegativeVO negative(KbConfidenceSignalDTO dto) {
         KbTargetObjectType type = validateCommon(dto);
-        String dedupeKey = dedupeKey(dto.getDsId(), type.getValue(), dto.getObjectId(), dto.getSignalKey());
-        boolean duplicate = !signalKeys.add(dedupeKey);
+        boolean duplicate = isDuplicateSignal(dto.getDsId(), type, dto.getObjectId(), dto.getSignalKey());
 
         KbKnowledgeRow row = rowRouter.selectByDsAndId(dto.getDsId(), type, dto.getObjectId());
         BigDecimal oldC = row.getConfidence() == null ? new BigDecimal("0.600") : row.getConfidence();

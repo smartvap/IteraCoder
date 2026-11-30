@@ -1,9 +1,8 @@
 package com.agenthub.ai.base.config;
 
 import com.agenthub.ai.base.common.ApplicationConstant;
+import com.agenthub.ai.base.common.AuthUserResolver;
 import com.agenthub.ai.base.context.BaseContext;
-import com.agenthub.ai.base.utils.JwtUtil;
-import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.ExpiredJwtException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,12 +23,13 @@ import java.util.List;
  * <ol>
  *   <li>检查请求路径是否在白名单 {@link #EXCLUDE_PATHS} 中，若在则直接放行</li>
  *   <li>从请求头中提取 JWT token（支持 Bearer 前缀）</li>
- *   <li>解析 token 获取 userId（当前为硬编码测试值）</li>
+ *   <li>经 {@link AuthUserResolver} 解析 userId（免登录模式取固定用户；登录模式校验 token）</li>
  *   <li>将 userId 设置到线程上下文 {@link BaseContext}，请求完成后清除</li>
  * </ol>
  *
- * <p>注意：当前 JWT 校验为简化实现，硬编码 userId 为 {@code 1522022}，
- * 未真正验证 token 有效性。生产环境需接入实际 JWT 验证逻辑。</p>
+ * <p>注意：本工程为 Servlet 栈（同时引入 web/webflux 时 Spring Boot 默认 SERVLET），
+ * 实际生效的认证闸门是 {@code JwtTokenUserInterceptor}；本过滤器仅在切换为 Reactive 时生效，
+ * 两者共用同一套解析逻辑以保持一致。</p>
  *
  * @see WebFilter
  * @see BaseContext
@@ -41,6 +41,10 @@ public class WebFluxConfig implements WebFilter {
     /** JWT 配置属性，用于获取 token header 名称 */
     @Autowired
     private JwtProperties jwtProperties;
+
+    /** 统一的当前用户解析入口（与 Servlet 拦截器共用） */
+    @Autowired
+    private AuthUserResolver authUserResolver;
 
     /** 不需要 JWT 认证的路径白名单 */
     private static final List<String> EXCLUDE_PATHS = List.of(
@@ -85,12 +89,13 @@ public class WebFluxConfig implements WebFilter {
         }
 
         try {
-            log.info("jwt校验:{}", token);
-
-            // TODO: 生产环境应替换为真实 JWT 解析逻辑，如 JwtUtil.parseToken(token)
-            // 当前为测试用途，硬编码 userId
-            Long userId = Long.valueOf("1522022");
-            log.info("当前用户的id：{}", userId);
+            // 解析当前用户：免登录模式固定用户，登录模式必须有效 token（统一逻辑见 AuthUserResolver）
+            Long userId = authUserResolver.resolveUserId(token);
+            if (userId == null) {
+                exchange.getResponse().setRawStatusCode(401);
+                return Mono.empty();
+            }
+            log.debug("当前用户的id：{}", userId);
 
             // 将 userId 设置到 ThreadLocal 上下文，供后续业务逻辑使用
             BaseContext.setCurrentId(userId);

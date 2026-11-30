@@ -8,7 +8,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 @Configuration
-@MapperScan({"com.agenthub.ai.base.mapper", "com.agenthub.ai.workflow.mapper"})
+@MapperScan({"com.agenthub.ai.base.mapper", "com.agenthub.ai.workflow.mapper", "com.agenthub.ai.reverse.mapper"})
 public class MyBatisPlusConfig {
 
     /**

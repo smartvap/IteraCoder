@@ -410,7 +410,24 @@ public class FeedbackWritebackService {
                 flow.getSignalKeys() == null ? "[]" : flow.getSignalKeys(), String.class));
     }
 
-    private Long reviewTaskIdAt(FeedbackFlow flow, int index) {
+    static Long reviewTaskIdAt(FeedbackFlow flow, int index) {
+        // 主路径：建议快照里带了自己的审核任务 ID（建审失败的项不占位，按下标取会错位）
+        List<KnowledgeSuggestion> suggestions =
+                FeedbackJsonUtil.parseList(flow.getSuggestions(), KnowledgeSuggestion.class);
+        boolean snapshotCarriesTaskIds = false;
+        for (KnowledgeSuggestion s : suggestions) {
+            if (s != null && s.getReviewTaskId() != null) {
+                snapshotCarriesTaskIds = true;
+                break;
+            }
+        }
+        if (snapshotCarriesTaskIds) {
+            if (index < 0 || index >= suggestions.size() || suggestions.get(index) == null) {
+                return null;
+            }
+            return suggestions.get(index).getReviewTaskId();
+        }
+        // 兜底：旧快照未回填 reviewTaskId，按原下标取（保持既有行为）
         List<Long> ids = FeedbackJsonUtil.parseLongList(flow.getReviewTaskIds());
         if (ids.isEmpty() || index >= ids.size()) {
             return null;

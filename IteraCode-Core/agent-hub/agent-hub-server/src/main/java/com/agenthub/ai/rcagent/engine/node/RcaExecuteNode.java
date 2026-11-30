@@ -59,7 +59,10 @@ public class RcaExecuteNode implements NodeAction {
             return failureResult(threadId, msg);
         }
         try {
-            boolean requireApproval = "MEDIUM".equals(riskLevel) || "HIGH".equals(riskLevel);
+            // requireManualApproval=true 语义是「已人工放行」：MED/HIGH 只有在审核决策 APPROVED 时才置 true，
+            // 否则执行层会拒绝执行（防止 recover/异常路径绕过审核直接放行）
+            boolean requireApproval = ("MEDIUM".equals(riskLevel) || "HIGH".equals(riskLevel))
+                    && "APPROVED".equals(reviewDecision);
             SqlGuardQuery query = SqlGuardQuery.builder()
                     .dsId(dsId)
                     .sql(sql)

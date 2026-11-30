@@ -1,0 +1,179 @@
+spring:
+  ai:
+    openai:
+      api-key: none
+    dashscope:
+#      api-key: ${QWENAPIKEY}
+      api-key: sk-your-dashscope-api-key-here
+    ollama:
+      base-url: http://localhost:11434
+      timeout: 30s
+    models:
+      - name: qwen35-9b
+        type: ollama
+        model: qwen35-9b
+        temperature: 0.7
+        # 注意：qwen35-9b 是思考型模型，思考链计入 num_predict，且 temperature=0.7 时会随机跑飞
+        # （实测同一个短 prompt 在 num_predict=8192 下思考链 200s+ 不收敛、content 为空；
+        #  num_predict=8 时 2s 返回）。这里取 2048：足够出 SQL，又能限制跑飞时的阻塞时长。
+        # 要彻底解决应换非思考型模型，或把本模块的 temperature 调低（只能改配置，代码覆盖实测无效）。
+        max-tokens: 2048
+        # 上下文窗口。不配则用 ollama 按显存推的默认值（本机 8G 显存 → 4096），
+        # 一旦注入的表结构较大就会 400「request (...) exceeds the available context size」：
+        # 实测 gray 库 296 张表、截断到 47 张后 prompt 已达 5811 tokens。
+        num-ctx: 16384
+      # ChatSQL 专用条目：与 qwen35-9b 是同一个 ollama 模型，只把温度压到 0.2。
+      #
+      # 为什么要单独开一条：温度是「yml 已设定的字段优先级高于运行期 options」，代码里覆盖不掉
+      # （见 api-contract.md「模型接入注意事项」），所以只能在配置层分叉。
+      # 0.7 时该模型会「输出退化」——实测把 `SELECT TABLE_NAME, TABLE_ROWS FROM (` 重复成 73KB
+      # 的无意义串（撞满 max-tokens 才停，括号不闭合）。NL→SQL 是确定性任务，不需要创作性。
+      # 单独开条目的好处：只影响 sqlchat，不动 qwen35-9b（智能体对话等仍用 0.7）。
+      # num-ctx / max-tokens 必须与上面保持一致：不配 num-ctx 会用 ollama 按显存推的 4096，
+      # 注入 47 张表（≈5950 tokens）时直接 400「exceeds the available context size」。
+      - name: sqlchat-nl2sql
+        type: ollama
+        model: qwen35-9b
+        temperature: 0.2
+        max-tokens: 2048
+        num-ctx: 16384
+      - name: qwen27b
+        type: ollama
+        model: qwen27b
+        temperature: 0.5
+        max-tokens: 1024
+      - name: ornith-9b
+        type: ollama
+        model: ornith-9b
+        temperature: 0.7
+        max-tokens: 4096
+      - name: qwen-max
+        type: dashscope
+        model: qwen-max
+        temperature: 0.5
+        max-tokens: 4096
+      - name: openai-gpt4
+        type: openai
+        model: gpt-4
+        base-url: https://api.openai.com
+        api-key: ${OPENAI_API_KEY:sk-your-key}
+        temperature: 0.7
+        max-tokens: 4096
+    primary: qwen35-9b
+#      timeout: 60s
+#      chat:
+#        model: gemma4-12b-local
+#        options:
+#          num-parallel: 2
+#          num-ctx: 4096
+#          max-tokens: 2048
+#          temperature: 0.7
+#      models: "{gemma4: 'gemma4-12b-local', qwen3: 'qwen3.6-35b-multimodal'}"
+  autoconfigure:
+    exclude:
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiAudioSpeechAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiAudioTranscriptionAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiEmbeddingAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiImageAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiModerationAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAgentAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeImageAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeVideoAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAudioSpeechAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAudioTranscriptionAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeRerankAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeEmbeddingAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeMultimodalEmbeddingAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAsyncToolCallingManagerAutoConfiguration
+
+  datasource:
+    username: root
+    password: root
+    url: jdbc:mysql://127.0.0.1:3306/ai_server?serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=utf8
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    type: com.alibaba.druid.pool.DruidDataSource
+  jpa:
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQL8Dialect
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      timeout: 10000ms
+      lettuce:
+        pool:
+          max-active: 8
+          max-idle: 4
+          min-idle: 1
+          max-wait: 2000ms
+
+logging:
+  level:
+    root: INFO
+
+agenthub:
+  workflow:
+    # 本地调试关闭 gitea 推送（避免要求 GIT_TOKEN 环境变量），代码仍写本地目录
+    git:
+      enabled: false
+    # DinD 沙箱：本地开发直接复用 Docker Desktop 的 Docker 守护进程，不额外拉起 DinD
+    sandbox:
+      # 本地沙箱连接方式（Windows）：Docker Desktop 4.3x+ 已移除「暴露 tcp://localhost:2375」设置，
+      # 且本项目 docker-java 的 httpclient5 transport 不支持 Windows 命名管道(npipe)，
+      # 因此先在本机起一个 DinD 容器把 Docker API 暴露到 2375（镜像源用国内加速）：
+      #   docker run -d --privileged --name agenthub-dind --restart unless-stopped \
+      #     -p 2375:2375 -e DOCKER_TLS_CERTDIR= docker:dind \
+      #     --host=tcp://0.0.0.0:2375 --tls=false --registry-mirror=https://docker.m.daocloud.io
+      # Linux/macOS 可直接用 unix:///var/run/docker.sock 连宿主 Docker，无需 DinD
+      docker-host: "tcp://localhost:2375"
+      # 连接的是外部 DinD 容器，后端无需再嵌套拉起 DinD
+      dind-enabled: false
+      # 首次连接时若 dind 内缺少 agent-hub/sandbox:latest，会在 dind 内自动构建
+      # （拉取 eclipse-temurin:17-jdk + apt 安装 maven），本机实测约 12 分钟；之后命中缓存秒级就绪
+      network-enabled: true
+  # llm-wiki 知识库服务（知识库 B，Python FastAPI 服务；与 application-dev.yml 保持一致）
+  # 启动：cd llm-wiki && .venv\Scripts\python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+  llm-wiki:
+    base-url: http://localhost:8000/api/v1
+    connect-timeout-ms: 3000
+    read-timeout-ms: 60000
+    upload-timeout-ms: 300000
+  # 逆向模块：本地允许扫描的来源根目录（集成冒烟用 D:\upload；不配置时创建作业会被全部拒绝）
+  reverse:
+    allowed-source-roots:
+      - "D:\\upload"
+
+sqlchat:
+  # 数据源密码密文的加密密钥。**本地默认值必须与库中存量密文的密钥一致**，否则 /sql-chat 连不上库
+  # （SqlChatCryptoKeyGate 只拦「空 / 内置默认值」，不校验能否解开存量密文）。
+  # 占位符先取环境变量，未设时用本机的开发密钥 —— 故 IDEA 直接 Run 也能起来，无需配环境变量。
+  crypto-key: ${SQLCHAT_CRYPTO_KEY:agenthub-sqlchat-local-dev-key-2026}
+  # ChatSQL 默认使用的模型 Bean 名（对应 spring.ai.models[].name）。
+  # 为什么要有它：前端模型下拉列的是 ollama 模型名（如 qwen35-9b:latest），不是 Spring 的
+  # Bean 名，永远匹配不上，于是每次提问都退到 spring.ai.primary（温度 0.7，会输出退化）。
+  # 这里把 sqlchat 的兜底模型单独指到低温度条目；找不到该 Bean 时仍会退到 spring.ai.primary。
+  model: sqlchat-nl2sql
+  # 模型流式生成的「首帧 / 增量间隔」超时（秒）。本地 CPU 推理预填可能超过一分钟，
+  # 太短会把「慢但可用」误判成「不可达」，太长则模型真挂了要等很久。
+  #
+  # 2026-10-08 本机实测：AMD RX 7600M XT（8G 显存/Vulkan）预填吞吐在 5~38 tok/s 之间剧烈波动，
+  # 全库注入（296 张表截断到 47 张 ≈ 5950 tokens）预填要约 160s~1200s，300s 必超。
+  # 故放宽到 900s；**但这只是兜底，真正的解法是在「表结构」抽屉里收敛注入范围**——
+  # 收敛到 1~5 张表（约 1200 tokens）时实测 10~110s 就能出 SQL。
+  # 另注意：JVM 侧 timeout 只取消下游订阅，拦不住已经在跑的 ollama 请求（见 SqlChatNl2SqlService 注释），
+  # 所以每次超时后 GPU 仍被占住数分钟，后续请求会排队；排查时需先重启 ollama 清队列。
+  model-timeout-seconds: 900
+  wiki:
+    # 知识库语义补充：本地已灌好 685 张表说明（参数库 299 + icdpub库 384 + 库级说明 2），
+    # 本地环境默认开启，方便验证；正式环境如无 wiki 服务请置 false。
+    # 开启后每次提问会额外做一次 /spaces/{space}/search（BM25 + 向量 RRF），把命中的业务术语拼进 prompt。
+    # 检索失败静默降级，不影响生成。
+    # 注意：wiki 里是 参数库(GRAY)/icdpub库(ICDPUB) 等历史库，与数据源不是同一批表，
+    # 因此 prompt 里显式声明「wiki 表名禁止写进 SQL」，它只提供术语，不提供可查询的表。
+    enabled: true
+    # llm-wiki 的知识空间名（空间名只允许 2-62 位字母/数字/._-，不能含中文）
+    space: dbschema
+    top-k: 5
+    context-max-chars: 1800

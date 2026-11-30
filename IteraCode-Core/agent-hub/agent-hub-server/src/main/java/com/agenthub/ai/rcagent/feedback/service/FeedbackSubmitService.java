@@ -19,6 +19,7 @@ import com.agenthub.ai.rcagent.kb.constant.KbFeedbackStatus;
 import com.agenthub.ai.rcagent.kb.dto.KbFeedbackSaveDTO;
 import com.agenthub.ai.rcagent.kb.vo.KbFeedbackSaveVO;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -60,6 +61,12 @@ public class FeedbackSubmitService {
         this.confidenceAdapter = confidenceAdapter;
         this.analysisService = analysisService;
         this.analyzeExecutor = Executors.newFixedThreadPool(2);
+    }
+
+    /** 停机回收分析线程池（原实现无关闭钩子，热部署/停机时线程泄漏） */
+    @PreDestroy
+    public void shutdown() {
+        analyzeExecutor.shutdown();
     }
 
     /**

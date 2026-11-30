@@ -25,8 +25,14 @@ public class JwtTokenUserInterceptor implements HandlerInterceptor {
     @Autowired
     private JwtProperties jwtProperties;
 
+    @Autowired
+    private AuthUserResolver authUserResolver;
+
     /**
      * 校验jwt
+     *
+     * <p>免登录模式（{@code agenthub.jwt.enabled=false}，默认）不校验 token，固定用户即可；
+     * 登录模式必须携带有效 token，否则 401。解析逻辑统一在 {@link AuthUserResolver}。</p>
      *
      * @param request
      * @param response
@@ -44,31 +50,35 @@ public class JwtTokenUserInterceptor implements HandlerInterceptor {
         //1、从请求头中获取令牌
         String token = request.getHeader(jwtProperties.getUserTokenName());
 
-        if (token != null && token.startsWith("Bearer ")) {
-            token = token.substring(7); // 去除 "Bearer " 前缀
-        }
-
-        //2、校验令牌
+        //2、校验令牌并解析当前用户
+        Long userId;
         try {
-//            log.info("jwt校验:{}", token);
-//            Claims claims = JwtUtil.parseJWT(jwtProperties.getUserSecretKey(), token);
-//            Long userId = Long.valueOf(claims.get(JwtClaimsConstant.USER_ID).toString());
-            Long userId = Long.valueOf("1522022");
-//            log.info("当前用户的id：", userId);
-            BaseContext.setCurrentId(userId);
-            //3、通过，放行
-            return true;
-        }
-
-        catch (ExpiredJwtException ex) {
+            userId = authUserResolver.resolveUserId(token);
+        } catch (ExpiredJwtException ex) {
+            log.warn("JWT token 已过期: {}", ex.getMessage());
             response.setStatus(401);
-
             return false;
-        }
-        catch (Exception ex) {
-            //4、不通过，响应401状态码
+        } catch (Exception ex) {
+            log.warn("JWT token 解析失败: {}", ex.getMessage());
             response.setStatus(401);
             return false;
         }
+        if (userId == null) {
+            //3、未认证：登录模式下 token 缺失/非法
+            response.setStatus(401);
+            return false;
+        }
+        BaseContext.setCurrentId(userId);
+        //4、通过，放行
+        return true;
+    }
+
+    /**
+     * 请求结束清理线程上下文，避免 Tomcat 线程复用导致身份串号。
+     */
+    @Override
+    public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
+        BaseContext.removeCurrentId();
     }
 }
+

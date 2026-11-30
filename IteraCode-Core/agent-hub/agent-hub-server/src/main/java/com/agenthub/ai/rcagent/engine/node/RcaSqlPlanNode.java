@@ -4,12 +4,16 @@ import com.agenthub.ai.rcagent.engine.constant.RcaWorkflowKeys;
 import com.agenthub.ai.workflow.event.WorkflowEventBus;
 import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.action.NodeAction;
+import com.alibaba.fastjson2.JSON;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.StreamingChatModel;
 import org.springframework.ai.chat.prompt.Prompt;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -51,6 +55,16 @@ public class RcaSqlPlanNode implements NodeAction {
                 用户问题：%s
                 数据源 ID：%s
                 %s
+
+                除上述 Markdown 规划外，必须在最后追加一段结构化要素（供归因建任务用，严格按格式，无法确定的写 -）：
+                ===PLAN-META===
+                metric: 被分析的核心指标名（如 订单量/投诉量）
+                current_start: 本期开始 yyyy-MM-dd
+                current_end: 本期结束 yyyy-MM-dd
+                base_start: 对比期开始 yyyy-MM-dd
+                base_end: 对比期结束 yyyy-MM-dd
+                dimensions: 逗号分隔的候选维度列
+                ===END===
                 """.formatted(truncate(question, 1500), dsId,
                 retrievalContext.isBlank() ? "" : "\n【检索上下文】\n" + truncate(retrievalContext, 4000));
 
@@ -59,9 +73,94 @@ public class RcaSqlPlanNode implements NodeAction {
             log.warn("RCAgent SQL 规划 LLM 输出为空，使用降级规划, threadId={}", threadId);
             plan = "- **查询目标**：按问题直接查数（LLM 规划失败降级）\n- **风险提示**：规划失败，SQL 需经验证分级后执行";
         }
-        plan = RcaNodeUtils.truncate(plan, 4000);
+        Map<String, String> meta = parsePlanMeta(plan);
+        // 结构化要素从规划正文中剥离：sql_generate 的输入保持纯规划文本
+        plan = RcaNodeUtils.truncate(stripPlanMeta(plan), 4000);
         publish(threadId, RcaWorkflowKeys.SQL_PLAN, plan, "RUNNING");
-        return Map.of(RcaWorkflowKeys.SQL_PLAN, plan);
+        return planResult(plan, meta);
+    }
+
+    private static Map<String, Object> planResult(String plan, Map<String, String> meta) {
+        Map<String, Object> result = new HashMap<>();
+        result.put(RcaWorkflowKeys.SQL_PLAN, plan);
+        putIfPresent(result, RcaWorkflowKeys.PLAN_METRIC, meta.get("metric"));
+        putIfPresent(result, RcaWorkflowKeys.PLAN_CURRENT_START, meta.get("current_start"));
+        putIfPresent(result, RcaWorkflowKeys.PLAN_CURRENT_END, meta.get("current_end"));
+        putIfPresent(result, RcaWorkflowKeys.PLAN_BASE_START, meta.get("base_start"));
+        putIfPresent(result, RcaWorkflowKeys.PLAN_BASE_END, meta.get("base_end"));
+        putIfPresent(result, RcaWorkflowKeys.PLAN_DIMENSIONS,
+                toJsonArray(meta.get("dimensions")));
+        return result;
+    }
+
+    private static void putIfPresent(Map<String, Object> result, String key, String value) {
+        if (value != null && !value.isBlank()) {
+            result.put(key, value);
+        }
+    }
+
+    /** 「渠道, 地区」→ ["渠道","地区"]；无维度返回 null（不写 state） */
+    private static String toJsonArray(String csv) {
+        if (csv == null || csv.isBlank()) {
+            return null;
+        }
+        List<String> dims = new ArrayList<>();
+        for (String part : csv.split("[,，、]")) {
+            String dim = part.strip();
+            if (!dim.isEmpty()) {
+                dims.add(dim);
+            }
+        }
+        return dims.isEmpty() ? null : JSON.toJSONString(dims);
+    }
+
+    /**
+     * 解析 ===PLAN-META=== 块（解析不到返回空 Map，不阻断主链路）。
+     * <p>只认块内的 key: value 行，块外内容忽略。</p>
+     */
+    static Map<String, String> parsePlanMeta(String text) {
+        Map<String, String> meta = new HashMap<>();
+        if (text == null || text.isBlank()) {
+            return meta;
+        }
+        boolean inBlock = false;
+        for (String raw : text.split("\\R")) {
+            String line = raw.strip();
+            if (line.equalsIgnoreCase("===PLAN-META===")) {
+                inBlock = true;
+                continue;
+            }
+            if (line.equalsIgnoreCase("===END===")) {
+                break;
+            }
+            if (!inBlock || line.isEmpty()) {
+                continue;
+            }
+            int idx = line.indexOf(':');
+            if (idx <= 0) {
+                continue;
+            }
+            String key = line.substring(0, idx).strip();
+            String value = line.substring(idx + 1).strip();
+            if (!value.isEmpty() && !"-".equals(value)) {
+                meta.put(key, value);
+            }
+        }
+        return meta;
+    }
+
+    /** 去掉结构化要素块，保留纯规划文本 */
+    static String stripPlanMeta(String text) {
+        if (text == null) {
+            return "";
+        }
+        int start = text.indexOf("===PLAN-META===");
+        if (start < 0) {
+            return text;
+        }
+        int end = text.indexOf("===END===", start);
+        String tail = end < 0 ? "" : text.substring(end + "===END===".length());
+        return (text.substring(0, start) + tail).strip();
     }
 
     private String callModel(String prompt) {

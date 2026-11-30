@@ -8,6 +8,8 @@ import com.agenthub.ai.rcagent.engine.config.RcaWorkflowGraphConfig;
 import com.agenthub.ai.rcagent.engine.constant.RcaReviewDecision;
 import com.agenthub.ai.rcagent.engine.constant.RcaWorkflowKeys;
 import com.agenthub.ai.rcagent.engine.constant.RcaWorkflowStatus;
+import com.agenthub.ai.rcagent.feedback.constant.FeedbackType;
+import com.agenthub.ai.rcagent.feedback.dto.FeedbackSubmitRequest;
 import com.agenthub.ai.rcagent.crosssource.support.CrossSourceStateSupport;
 import com.agenthub.ai.rcagent.engine.dto.RcaSessionQueryDTO;
 import com.agenthub.ai.rcagent.engine.dto.RcaWorkflowStartRequest;
@@ -115,6 +117,8 @@ public class RcaWorkflowService {
     private final com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver rcaWorkflowSaver;
     /** 候选源解析服务（module-002 多源入口复用；容器外/单测构造时可为 null） */
     private final RcaSourceGroupService rcaSourceGroupService;
+    /** feedback-loop 提交服务（module-008；未接入时为 null，反馈仅落 metadata.remark） */
+    private final com.agenthub.ai.rcagent.feedback.service.FeedbackSubmitService feedbackSubmitService;
     private final ExecutorService executor = Executors.newCachedThreadPool();
 
     @Value("${agenthub.rcagent.saver-type:memory}")
@@ -133,7 +137,9 @@ public class RcaWorkflowService {
             @org.springframework.beans.factory.annotation.Autowired(required = false)
             com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver rcaWorkflowSaver,
             @org.springframework.beans.factory.annotation.Autowired(required = false)
-            RcaSourceGroupService rcaSourceGroupService) {
+            RcaSourceGroupService rcaSourceGroupService,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.agenthub.ai.rcagent.feedback.service.FeedbackSubmitService feedbackSubmitService) {
         this.rcaWorkflowCompiledGraph = rcaWorkflowCompiledGraph;
         this.eventBus = eventBus;
         this.metadataMapper = metadataMapper;
@@ -141,6 +147,21 @@ public class RcaWorkflowService {
         this.stateSerializer = stateSerializer;
         this.rcaWorkflowSaver = rcaWorkflowSaver;
         this.rcaSourceGroupService = rcaSourceGroupService;
+        this.feedbackSubmitService = feedbackSubmitService;
+    }
+
+    /**
+     * 兼容 7 参构造（候选源解析服务缺失）：feedback-loop 缺省为 null，反馈仅落 metadata.remark。
+     */
+    public RcaWorkflowService(CompiledGraph rcaWorkflowCompiledGraph,
+            WorkflowEventBus eventBus,
+            RcaWorkflowMetadataMapper metadataMapper,
+            RcaReviewAuditMapper reviewAuditMapper,
+            com.alibaba.cloud.ai.graph.serializer.StateSerializer stateSerializer,
+            com.alibaba.cloud.ai.graph.checkpoint.BaseCheckpointSaver rcaWorkflowSaver,
+            RcaSourceGroupService rcaSourceGroupService) {
+        this(rcaWorkflowCompiledGraph, eventBus, metadataMapper, reviewAuditMapper,
+                stateSerializer, rcaWorkflowSaver, rcaSourceGroupService, null);
     }
 
     /**
@@ -156,7 +177,6 @@ public class RcaWorkflowService {
         this(rcaWorkflowCompiledGraph, eventBus, metadataMapper, reviewAuditMapper,
                 stateSerializer, rcaWorkflowSaver, null);
     }
-
     /**
      * 构建 RunnableConfig（threadId 通过 checkpoint saver 与 RcaWorkflowKeys.THREAD_ID_KEY 关联）。
      */
@@ -452,27 +472,8 @@ public class RcaWorkflowService {
                     config, stateUpdate, RcaWorkflowGraphConfig.RCA_REVIEW_NODE);
 
             // 审核审计落库延后到 updateState 成功之后，避免失败/无主会话留下脏审计（修复审查问题 5）
-            RcaReviewAudit audit = new RcaReviewAudit();
-            audit.setThreadId(threadId);
-            audit.setReviewObject("SQL");
-            if (meta != null) {
-                audit.setRiskLevel(meta.getRiskLevel());
-            }
-            if (resumeState != null) {
-                // module-003：跨源会话审核审计取逐源 SQL（截断 65535）；单源会话该键缺失 ⇒ 回退 sql_generate（现状）
-                String crossPlans = RcaWorkflowKeys.extractStateText(
-                        resumeState, RcaWorkflowKeys.SOURCE_QUERY_PLANS, "");
-                audit.setSqlDraft(crossPlans.isBlank()
-                        ? truncate(RcaWorkflowKeys.extractStateText(
-                                resumeState, RcaWorkflowKeys.SQL_GENERATE, ""), 65535)
-                        : truncate(crossPlans, 65535));
-            }
-            audit.setDecision(decision.name());
-            audit.setComment(comment != null && comment.length() > 1024
-                    ? comment.substring(0, 1024) : comment);
-            audit.setReviewerId(BaseContext.getCurrentId());
-            audit.setCreateTime(new Date());
-            reviewAuditMapper.insert(audit);
+            writeReviewAudit(threadId, decision.name(), comment, resumeState,
+                    meta == null ? null : meta.getRiskLevel());
 
             // TERMINATED 同步返回
             if (RcaReviewDecision.TERMINATED.equals(decision)) {
@@ -646,6 +647,46 @@ public class RcaWorkflowService {
     }
 
     /**
+     * 审核审计落库（rcagent_review_audit）。
+     * <p>review_object 按「审的究竟是什么」取值：有 SQL 草案 → SQL；只有归因结论（无 SQL 路径）→ ATTRIBUTION，
+     * 结论原文落 conclusion。风险等级优先取 checkpoint 快照，取不到再回退元数据表（meta 可能为 null）。</p>
+     */
+    private void writeReviewAudit(String threadId, String decision, String comment,
+            OverAllState state, String metaRiskLevel) {
+        String sqlDraft = "";
+        String conclusion = "";
+        String riskLevel = "";
+        if (state != null) {
+            // module-003：跨源会话审核审计取逐源 SQL（截断 65535）；单源会话该键缺失 ⇒ 回退 sql_generate
+            String crossPlans = RcaWorkflowKeys.extractStateText(
+                    state, RcaWorkflowKeys.SOURCE_QUERY_PLANS, "");
+            sqlDraft = crossPlans.isBlank()
+                    ? RcaWorkflowKeys.extractStateText(state, RcaWorkflowKeys.SQL_GENERATE, "")
+                    : crossPlans;
+            conclusion = RcaWorkflowKeys.extractStateText(state, RcaWorkflowKeys.RESULT_SUMMARY, "");
+            if (conclusion.isBlank()) {
+                conclusion = RcaWorkflowKeys.extractStateText(state, RcaWorkflowKeys.ATTRIBUTION_RESULT, "");
+            }
+            if (conclusion.isBlank()) {
+                conclusion = RcaWorkflowKeys.extractStateText(state, RcaWorkflowKeys.QUERY_ANSWER, "");
+            }
+            riskLevel = RcaWorkflowKeys.extractStateText(state, RcaWorkflowKeys.RISK_LEVEL, "");
+        }
+        RcaReviewAudit audit = new RcaReviewAudit();
+        audit.setThreadId(threadId);
+        audit.setReviewObject(sqlDraft.isBlank() && !conclusion.isBlank() ? "ATTRIBUTION" : "SQL");
+        audit.setSqlDraft(sqlDraft.isBlank() ? null : truncate(sqlDraft, 65535));
+        audit.setConclusion(conclusion.isBlank() ? null : truncate(conclusion, 65535));
+        audit.setRiskLevel(riskLevel.isBlank() ? metaRiskLevel : riskLevel);
+        audit.setDecision(decision);
+        audit.setComment(comment != null && comment.length() > 1024
+                ? comment.substring(0, 1024) : comment);
+        audit.setReviewerId(BaseContext.getCurrentId());
+        audit.setCreateTime(new Date());
+        reviewAuditMapper.insert(audit);
+    }
+
+    /**
      * 根据 checkpoint state 判断工作流中断位置，返回应续跑的节点名。
      * 判断顺序与图执行顺序相反：越靠后越精确。
      */
@@ -672,11 +713,7 @@ public class RcaWorkflowService {
         }
         if (hasStateValue(state, RcaWorkflowKeys.RISK_LEVEL)) {
             String risk = RcaWorkflowKeys.extractStateText(state, RcaWorkflowKeys.RISK_LEVEL, "");
-            if ("LOW".equals(risk)) {
-                return RcaWorkflowGraphConfig.RCA_EXECUTE_NODE;
-            }
-            // MEDIUM/HIGH：已审核放行（review_decision=APPROVED 已被上方处理）
-            return RcaWorkflowGraphConfig.RCA_EXECUTE_NODE;
+            return resumeAfterRisk(risk, decision);
         }
         if (hasStateValue(state, RcaWorkflowKeys.SQL_GENERATE)) {
             return RcaWorkflowGraphConfig.RCA_VALIDATE_NODE;
@@ -692,6 +729,22 @@ public class RcaWorkflowService {
             return RcaWorkflowGraphConfig.RCA_RETRIEVAL_NODE;
         }
         return RcaWorkflowGraphConfig.RCA_INTENT_NODE;
+    }
+
+    /**
+     * 风险等级已定时的续跑点。
+     * <p>MEDIUM/HIGH 只有 {@code review_decision=APPROVED} 才能执行；会话非 WAITING_REVIEW 状态
+     * （如审核中断后进程重启、或打回重生成时失败）不得直达执行节点，否则等于绕过人工审核。
+     * 未放行的 MED/HIGH 一律回审核节点重新等待人工决策；SENT_BACK 回 SQL 重生成。</p>
+     */
+    static String resumeAfterRisk(String risk, String decision) {
+        if ("LOW".equals(risk) || "APPROVED".equals(decision)) {
+            return RcaWorkflowGraphConfig.RCA_EXECUTE_NODE;
+        }
+        if ("SENT_BACK".equals(decision)) {
+            return RcaWorkflowGraphConfig.RCA_SQL_GENERATE_NODE;
+        }
+        return RcaWorkflowGraphConfig.RCA_REVIEW_NODE;
     }
 
     private static boolean hasStateValue(OverAllState state, String key) {
@@ -844,6 +897,14 @@ public class RcaWorkflowService {
         meta.setRemark("手动终止");
         updateMetadataStatus(meta);
 
+        // 1.1 审计留痕：手动终止同样是一次人工决策（落库失败不阻断终止动作）
+        try {
+            writeReviewAudit(threadId, RcaReviewDecision.TERMINATED.name(), "手动终止", null,
+                    meta.getRiskLevel());
+        } catch (Exception e) {
+            log.warn("RCAgent 手动终止审计落库失败: threadId={}", threadId, e);
+        }
+
         // 2. 更新 graph checkpoint
         RunnableConfig config = buildConfig(threadId);
         try {
@@ -956,8 +1017,60 @@ public class RcaWorkflowService {
         meta.setUpdateTime(new Date());
         metadataMapper.updateById(meta);
         log.info("RCAgent 反馈已记录: threadId={}, feedbackType={}", threadId, feedbackType);
-        // TODO 转发 feedback-loop（依赖模块契约占位）：待 module-008 接口契约确定后在此对齐
+        forwardToFeedbackLoop(meta, threadId, feedbackType, comment);
         return "反馈已记录";
+    }
+
+    /**
+     * 转发 feedback-loop（module-008）：引擎侧只有 threadId/类型/文本，缺的上下文从元数据与 checkpoint 补齐。
+     * <p>转发失败只告警——反馈原文已落在 metadata.remark，不能让下游不可用把用户反馈弄丢。</p>
+     */
+    private void forwardToFeedbackLoop(RcaWorkflowMetadata meta, String threadId,
+            String feedbackType, String comment) {
+        if (feedbackSubmitService == null) {
+            log.debug("RCAgent 反馈未转发：feedback-loop 未接入, threadId={}", threadId);
+            return;
+        }
+        String mappedType = switch (feedbackType) {
+            case "USEFUL" -> FeedbackType.POSITIVE.getValue();
+            case "USELESS" -> FeedbackType.NEGATIVE.getValue();
+            case "CORRECTION" -> FeedbackType.CORRECTION.getValue();
+            default -> feedbackType;
+        };
+        if (meta.getDsId() == null || meta.getDsId().isBlank()
+                || meta.getQuestion() == null || meta.getQuestion().isBlank()
+                || !FeedbackType.isValid(mappedType)) {
+            log.warn("RCAgent 反馈未转发：元数据缺 dsId/question 或类型无法映射, threadId={}", threadId);
+            return;
+        }
+        try {
+            FeedbackSubmitRequest submit = new FeedbackSubmitRequest();
+            submit.setDsId(meta.getDsId());
+            submit.setSessionId(threadId);
+            submit.setQuestion(meta.getQuestion());
+            submit.setGeneratedSql(generatedSqlOf(threadId));
+            submit.setFeedbackType(mappedType);
+            submit.setUserComment(comment);
+            feedbackSubmitService.submit(submit);
+        } catch (Exception e) {
+            log.warn("RCAgent 反馈转发 feedback-loop 失败（已记 metadata.remark）: threadId={}, {}",
+                    threadId, e.getMessage());
+        }
+    }
+
+    /** 取会话的 SQL 草案原文（checkpoint 内为未脱敏原文）；取不到返回 null */
+    private String generatedSqlOf(String threadId) {
+        try {
+            Map<String, Object> stateData = queryLatestState(threadId);
+            if (stateData == null) {
+                return null;
+            }
+            String sql = RcaWorkflowKeys.extractStateText(
+                    stateSerializer.stateOf(stateData), RcaWorkflowKeys.SQL_GENERATE, "");
+            return sql.isBlank() ? null : truncate(sql, 65535);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     // ============ 收尾辅助 ============

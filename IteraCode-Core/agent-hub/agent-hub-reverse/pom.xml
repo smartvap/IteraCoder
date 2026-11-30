@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.agenthub</groupId>
+        <artifactId>agent-hub</artifactId>
+        <version>agent-hub-1.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <!-- GAV 对齐先例模块 agent-hub-dbaccess（groupId 为 com.agenthub） -->
+    <groupId>com.agenthub</groupId>
+    <artifactId>agent-hub-reverse</artifactId>
+    <version>agent-hub-1.0</version>
+    <packaging>jar</packaging>
+    <name>agent-hub-reverse</name>
+    <description>agent-hub 逆向工程独立模块（constant/config/entity/mapper 与 DDL），被 agent-hub-server 依赖</description>
+
+    <properties>
+        <java.version>17</java.version>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+        <maven.compiler.source>17</maven.compiler.source>
+        <maven.compiler.target>17</maven.compiler.target>
+    </properties>
+
+    <!--
+      依赖版本统一来自父 pom dependencyManagement（spring-boot BOM / spring-ai BOM / mybatis-plus），本模块不写死版本。
+      通用响应类说明：BaseResponse 位于 agent-hub-server（com.agenthub.ai.base.common），独立模块不能反向依赖 server，
+      故本模块自建 com.agenthub.ai.reverse.common.ApiResponse（字段结构一致），实现与 server 解耦。
+    -->
+    <dependencies>
+        <!-- Web 基础（传递 spring-boot-starter：@ConfigurationProperties/@Component/ApplicationRunner 能力） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- MyBatis-Plus（实体注解 + BaseMapper），版本由父 pom mybatis-plus.version 统一 -->
+        <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+        </dependency>
+
+        <!-- Ollama 模型接入（对齐 agent-hub-server 的 spring-ai 依赖写法），版本由父 pom model-ollama.version 统一 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-ollama</artifactId>
+        </dependency>
+
+        <!-- Lombok（版本由 spring-boot BOM 管理），仅编译期 -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- 编译器配置继承父 pom pluginManagement（release 17 + lombok 注解处理器） -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

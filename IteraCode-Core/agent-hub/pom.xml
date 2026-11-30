@@ -176,6 +176,7 @@
     <modules>
         <module>agent-hub-server</module> <!-- 子工程的目录名，需与实际一致 -->
         <module>agent-hub-dbaccess</module> <!-- 数据库访问公共模块（Java SPI 库），被 server 及 module-003/006/007/009 依赖 -->
+        <module>agent-hub-reverse</module> <!-- 逆向工程独立模块，被 agent-hub-server 依赖 -->
     </modules>
 
     <!-- 插件管理（可选，统一编译、打包插件版本） -->

@@ -44,6 +44,13 @@ public class KnowledgeSuggestion {
     /** 结构化修正建议 {operation, patch} JSON（module-004 兼容） */
     private String suggestedChange;
 
+    /**
+     * 建审成功后回填的 module-004 审核任务 ID。
+     * <p>fb_feedback_flow.review_task_ids 只收录建审成功的任务（失败/不可回写的建议不占位），
+     * 与 suggestions 下标天然不对齐，回写时按本字段取任务，不能按下标猜。</p>
+     */
+    private Long reviewTaskId;
+
     /** 是否有建议对象（非 UNKNOWN 且具备可写字段） */
     public boolean actionable() {
         return targetObjectType != null

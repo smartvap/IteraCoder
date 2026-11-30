@@ -42,38 +42,11 @@ public class RcaResultCheckNode implements NodeAction {
         publish(threadId, RcaWorkflowKeys.WORKFLOW_MESSAGE, "正在校验结果并生成摘要...", "RUNNING");
 
         // 摘要层面失败关键词（含「未实际执行」的策略性未执行，仅影响摘要文案）
-        boolean summaryFailed = queryResult.contains("执行失败") || queryResult.contains("执行降级")
-                || queryResult.contains("未实际执行");
         // 终态层面失败：仅「执行失败/执行降级」等真实失败才回写 FAILED（未实际执行可能为策略语义，不误标）
         boolean terminalFailed = queryResult.contains("执行失败") || queryResult.contains("执行降级");
 
-        String summary;
-        if ("CHAT".equals(intentType) || queryResult.isBlank()) {
-            if (!answer.isBlank()) {
-                // F3：答题节点已产出聚焦回答，优先展示；不再转贴整段检索证据
-                summary = "【结论】该问题为普通知识问答（" + intentType + "），未执行 SQL 查询。\n"
-                        + "【回答】\n" + RcaNodeUtils.truncate(answer, 4000);
-            } else {
-                // 答题节点缺失/失败（无 answer 键）：回退既有「回答参考（检索证据）」行为
-                summary = "【结论】该问题为普通知识问答（" + intentType + "），未执行 SQL 查询。\n"
-                        + "回答参考（检索证据）：\n"
-                        + RcaNodeUtils.truncate(retrievalContext.isBlank() ? "无检索证据" : retrievalContext, 4000);
-            }
-        } else if (summaryFailed) {
-            summary = "【结论】查询未能取得有效数据：" + RcaNodeUtils.truncate(queryResult, 2000);
-        } else {
-            // QUERY 成功分支：查数作答节点产出结论时以「结论句 + 明细」呈现；无结论（LLM 失败/空/泄漏）逐字符回退既有文案
-            if (!queryAnswer.isBlank()) {
-                summary = "【结论】" + RcaNodeUtils.truncate(queryAnswer, 1000) + "\n\n【明细】\n"
-                        + RcaNodeUtils.truncate(queryResult, 5000);
-            } else {
-                summary = "【结论】查询已完成，明细如下：\n" + RcaNodeUtils.truncate(queryResult, 5000);
-            }
-        }
-        if (attributionResult != null && !attributionResult.isBlank()) {
-            summary += "\n\n【归因分析】\n" + RcaNodeUtils.truncate(attributionResult, 4000);
-        }
-        summary = RcaNodeUtils.truncate(summary, 6000);
+        String summary = buildSummary(intentType, queryResult, queryAnswer, answer, retrievalContext,
+                attributionResult);
 
         log.info("RCAgent 结果校验：summaryLength={}, question='{}'", summary.length(),
                 RcaNodeUtils.truncate(question, 80));
@@ -90,6 +63,50 @@ public class RcaResultCheckNode implements NodeAction {
             result.put(RcaWorkflowKeys.WORKFLOW_STATUS, "FAILED");
         }
         return result;
+    }
+
+    /**
+     * 摘要组装（纯函数，便于单测）。
+     * <p>只有 CHAT 意图才写「普通知识问答」；QUERY/ATTRIBUTION 而 query_result 为空时是
+     * 「查询未产出结果」，不能标成知识问答（否则运营按「知识问答」排查，误导方向）。</p>
+     */
+    static String buildSummary(String intentType, String queryResult, String queryAnswer,
+            String answer, String retrievalContext, String attributionResult) {
+        // 摘要层面失败关键词（含「未实际执行」的策略性未执行，仅影响摘要文案）
+        boolean summaryFailed = queryResult.contains("执行失败") || queryResult.contains("执行降级")
+                || queryResult.contains("未实际执行");
+        String summary;
+        if ("CHAT".equals(intentType)) {
+            if (!answer.isBlank()) {
+                // F3：答题节点已产出聚焦回答，优先展示；不再转贴整段检索证据
+                summary = "【结论】该问题为普通知识问答（" + intentType + "），未执行 SQL 查询。\n"
+                        + "【回答】\n" + RcaNodeUtils.truncate(answer, 4000);
+            } else {
+                // 答题节点缺失/失败（无 answer 键）：回退既有「回答参考（检索证据）」行为
+                summary = "【结论】该问题为普通知识问答（" + intentType + "），未执行 SQL 查询。\n"
+                        + "回答参考（检索证据）：\n"
+                        + RcaNodeUtils.truncate(retrievalContext.isBlank() ? "无检索证据" : retrievalContext, 4000);
+            }
+        } else if (queryResult.isBlank()) {
+            summary = "【结论】查询未产出结果（意图 " + intentType + "），未取得可分析的数据。\n";
+            if (!answer.isBlank()) {
+                summary += "【回答】\n" + RcaNodeUtils.truncate(answer, 4000);
+            }
+        } else if (summaryFailed) {
+            summary = "【结论】查询未能取得有效数据：" + RcaNodeUtils.truncate(queryResult, 2000);
+        } else {
+            // QUERY 成功分支：查数作答节点产出结论时以「结论句 + 明细」呈现；无结论（LLM 失败/空/泄漏）逐字符回退既有文案
+            if (!queryAnswer.isBlank()) {
+                summary = "【结论】" + RcaNodeUtils.truncate(queryAnswer, 1000) + "\n\n【明细】\n"
+                        + RcaNodeUtils.truncate(queryResult, 5000);
+            } else {
+                summary = "【结论】查询已完成，明细如下：\n" + RcaNodeUtils.truncate(queryResult, 5000);
+            }
+        }
+        if (attributionResult != null && !attributionResult.isBlank()) {
+            summary += "\n\n【归因分析】\n" + RcaNodeUtils.truncate(attributionResult, 4000);
+        }
+        return RcaNodeUtils.truncate(summary, 6000);
     }
 
     private void publish(String threadId, String key, String value, String status) {

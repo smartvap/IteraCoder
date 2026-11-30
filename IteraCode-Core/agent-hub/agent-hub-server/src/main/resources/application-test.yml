@@ -1,0 +1,119 @@
+spring:
+  ai:
+    openai:
+      api-key: none
+    dashscope:
+#      api-key: ${QWENAPIKEY}
+      api-key: sk-your-dashscope-api-key-here
+    ollama:
+      base-url: http://localhost:11434
+      timeout: 30s
+    models:
+      - name: gemma4:26b
+        type: ollama
+        model: gemma4:26b
+        temperature: 0.7
+        max-tokens: 512
+      - name: llama4:16x17b
+        type: ollama
+        model: llama4:16x17b
+        temperature: 0.5
+        max-tokens: 1024
+      - name: qwen3:8b
+        type: ollama
+        model: qwen3:8b
+        temperature: 0.5
+        max-tokens: 1024
+      - name: deepseek-v4-pro
+        type: dashscope
+        model: deepseek-v4-pro
+        temperature: 0.7
+        max-tokens: 4096
+      - name: qwen-max
+        type: dashscope
+        model: qwen-max
+        temperature: 0.5
+        max-tokens: 4096
+      - name: openai-gpt4
+        type: openai
+        model: gpt-4
+        base-url: https://api.openai.com
+        api-key: ${OPENAI_API_KEY:sk-your-key}
+        temperature: 0.7
+        max-tokens: 4096
+    primary: qwen3:8b
+#      timeout: 60s
+#      chat:
+#        model: gemma4-12b-local
+#        options:
+#          num-parallel: 2
+#          num-ctx: 4096
+#          max-tokens: 2048
+#          temperature: 0.7
+#      models: "{gemma4: 'gemma4-12b-local', qwen3: 'qwen3.6-35b-multimodal'}"
+  autoconfigure:
+    exclude:
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiAudioSpeechAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiAudioTranscriptionAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiEmbeddingAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiImageAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiModerationAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAgentAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeImageAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeVideoAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAudioSpeechAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAudioTranscriptionAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeRerankAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeEmbeddingAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeMultimodalEmbeddingAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAsyncToolCallingManagerAutoConfiguration
+
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:sql/init-mysql.sql
+      continue-on-error: true
+
+  datasource:
+    username: root
+    password: root
+    url: jdbc:mysql://127.0.0.1:3306/ai_server?serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=utf8
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    type: com.alibaba.druid.pool.DruidDataSource
+  jpa:
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQL8Dialect
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      timeout: 10000ms
+      lettuce:
+        pool:
+          max-active: 8
+          max-idle: 4
+          min-idle: 1
+          max-wait: 2000ms
+
+logging:
+  level:
+    root: INFO
+
+agenthub:
+  workflow:
+    # 测试环境关闭 gitea 推送，避免启动时必须提供 GIT_TOKEN 环境变量
+    git:
+      enabled: false
+    # DinD 沙箱：测试机复用本机 Docker 守护进程（不开 DinD；Docker 不可用时仅沙箱降级，不中断启动）
+    sandbox:
+      # Windows 需先起 DinD 容器暴露 Docker API（httpclient5 不支持 npipe，Docker Desktop 已移除 TCP 暴露）：
+      #   docker run -d --privileged --name agenthub-dind --restart unless-stopped \
+      #     -p 2375:2375 -e DOCKER_TLS_CERTDIR= docker:dind \
+      #     --host=tcp://0.0.0.0:2375 --tls=false --registry-mirror=https://docker.m.daocloud.io
+      # Linux/macOS 可直接用 unix:///var/run/docker.sock
+      docker-host: "tcp://localhost:2375"
+      dind-enabled: false
+      # 沙箱容器是否联网（Maven 拉依赖需 true；纯内网离线环境改 false）
+      network-enabled: true

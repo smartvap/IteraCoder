@@ -10,6 +10,7 @@ import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.StreamingChatModel;
 import org.springframework.ai.chat.prompt.Prompt;
 
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -59,15 +60,7 @@ public class RcaIntentNode implements NodeAction {
             output = "QUERY\n意图识别失败（LLM 空输出），默认按查数处理。";
         }
         output = RcaNodeUtils.truncate(output, 2000);
-        String firstLine = output.strip().split("\\R", 2)[0].strip().toUpperCase();
-        String intentType;
-        if (firstLine.contains("ATTRIBUTION")) {
-            intentType = "ATTRIBUTION";
-        } else if (firstLine.contains("CHAT")) {
-            intentType = "CHAT";
-        } else {
-            intentType = "QUERY";
-        }
+        String intentType = parseIntentType(output);
         String intentResult = output;
         log.info("RCAgent 意图识别: type={}, question='{}'", intentType, truncateForPrompt(question, 80));
         // 日志截断（AGENTS.md 5.3）：问题原文不全量落日志
@@ -80,6 +73,30 @@ public class RcaIntentNode implements NodeAction {
                 RcaWorkflowKeys.WORKFLOW_STATUS, "RUNNING",
                 RcaWorkflowKeys.WORKFLOW_MESSAGE, "意图识别完成：" + intentType
         );
+    }
+
+    /**
+     * 从模型输出中取意图类型（纯函数，便于单测）。
+     * <p>取「第一个有内容的非围栏行」：模型常把结果包进 ```text 围栏，直接取首行会拿到
+     * 围栏标记（"```TEXT"）从而误判为 QUERY。围栏行整行丢弃，空行跳过。</p>
+     */
+    static String parseIntentType(String output) {
+        String firstLine = "";
+        for (String line : output.split("\\R")) {
+            String stripped = line.strip();
+            if (stripped.isEmpty() || stripped.startsWith("```")) {
+                continue;
+            }
+            firstLine = stripped.toUpperCase(Locale.ROOT);
+            break;
+        }
+        if (firstLine.contains("ATTRIBUTION")) {
+            return "ATTRIBUTION";
+        }
+        if (firstLine.contains("CHAT")) {
+            return "CHAT";
+        }
+        return "QUERY";
     }
 
     private String callModel(String prompt) {

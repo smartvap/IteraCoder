@@ -184,6 +184,13 @@
             <version>${project.version}</version>
         </dependency>
 
+        <!-- 逆向工程独立模块（constant/config/entity/mapper 与 DDL）：@MapperScan 的 reverse.mapper 包已迁移至此 -->
+        <dependency>
+            <groupId>com.agenthub</groupId>
+            <artifactId>agent-hub-reverse</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
     </dependencies>
     
     <build>

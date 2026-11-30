@@ -142,7 +142,9 @@ public class KbCrawlerTaskService {
         }
         boolean fullMode = false; // 调度以增量为主
         String evidence = "trigger=" + triggerType;
-        executeInternal(task.getDsId(), type, fullMode, triggerType, evidence, task.getId());
+        // 异步执行：调度线程是 @Scheduled 单线程，同步跑完整采集会阻塞其它任务与下一轮 tick
+        executor.submit(() -> executeInternal(
+                task.getDsId(), type, fullMode, triggerType, evidence, task.getId()));
     }
 
     /**
@@ -242,10 +244,12 @@ public class KbCrawlerTaskService {
         row.setTaskType(type.getValue());
         row.setTaskName(dsId + " " + type.getValue());
         row.setStatus(TaskStatus.SCHEDULED.getValue());
-        row.setPauseFlag(type == TaskType.RUNTIME_COLLECT ? 1 : 0);
+        // pause_flag 一律按 DDL 默认 0：调度器只扫 pause_flag=0，若此处把 RUNTIME_COLLECT 置 1，
+        // 运行时采集永远不会被调度（开关统一由 agenthub.kbcrawler.runtime.enabled 控制）
+        row.setPauseFlag(0);
         row.setTriggerType(KbCrawlerConstant.TRIGGER_MANUAL);
         row.setRunCount(0);
-        if (type == TaskType.RUNTIME_COLLECT) {
+        if (type == TaskType.RUNTIME_COLLECT && !properties.runtimeEnabled()) {
             row.setRemark(KbCrawlerConstant.REMARK_RUNTIME_DISABLED);
         }
         row.setCreateTime(now);

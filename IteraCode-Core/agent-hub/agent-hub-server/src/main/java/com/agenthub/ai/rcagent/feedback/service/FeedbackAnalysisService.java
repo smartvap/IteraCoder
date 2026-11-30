@@ -228,6 +228,9 @@ public class FeedbackAnalysisService {
             try {
                 Long taskId = createSingleReviewTask(flow, suggestion);
                 if (taskId != null) {
+                    // 任务 ID 回填到建议快照：review_task_ids 跳过建审失败项后下标会错位，
+                    // 回写按建议自身取任务（见 FeedbackWritebackService.reviewTaskIdAt）
+                    suggestion.setReviewTaskId(taskId);
                     taskIds.add(taskId);
                 }
             } catch (Exception e) {

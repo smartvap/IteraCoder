@@ -3,25 +3,38 @@ package com.agenthub.ai.dbaccess.registry;
 import com.agenthub.ai.dbaccess.constant.DbAccessConstants;
 import com.agenthub.ai.dbaccess.exception.DbAccessErrorCode;
 import com.agenthub.ai.dbaccess.exception.DbAccessException;
+import com.agenthub.ai.dbaccess.secret.SecretSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * ${ENV} 占位符解析器（凭据脱敏：密码仅以环境变量引用形式解析，结果不落日志/异常/响应）。
+ * ${ENV} 占位符解析器（凭据脱敏：密码仅以引用形式解析，结果不落日志/异常/响应）。
+ *
+ * <p>查找链（先命中先用）：Spring 属性 → 系统环境变量 → 注册的 {@link SecretSource}。
+ * 第三环用于「密文存在业务表里」的数据源，见该接口 javadoc。</p>
  */
 @Component
 public class EnvPlaceholderResolver {
+
+    private static final Logger log = LoggerFactory.getLogger(EnvPlaceholderResolver.class);
 
     private static final Pattern ANY_PLACEHOLDER = Pattern.compile("\\$\\{([^}]+)\\}");
 
     private final Environment environment;
 
-    public EnvPlaceholderResolver(Environment environment) {
+    /** 可插拔密码来源；无实现时 Spring 注入空列表 */
+    private final List<SecretSource> secretSources;
+
+    public EnvPlaceholderResolver(Environment environment, List<SecretSource> secretSources) {
         this.environment = environment;
+        this.secretSources = secretSources == null ? List.of() : secretSources;
     }
 
     /**
@@ -83,6 +96,26 @@ public class EnvPlaceholderResolver {
         String fromSystem = System.getenv(varName);
         if (fromSystem != null && !fromSystem.isBlank()) {
             return Optional.of(fromSystem);
+        }
+        return lookupFromSources(varName);
+    }
+
+    /**
+     * 逐个咨询可插拔来源。单个来源异常按「未命中」处理 —— 一个来源挂掉不该让整条解析链失败
+     * （否则它认领范围之外的引用也会跟着解析不出来）。
+     *
+     * <p>日志只记来源类名，不记引用名与值（凭据禁出）。</p>
+     */
+    private Optional<String> lookupFromSources(String varName) {
+        for (SecretSource source : secretSources) {
+            try {
+                Optional<String> value = source.resolve(varName);
+                if (value != null && value.isPresent() && !value.get().isBlank()) {
+                    return value;
+                }
+            } catch (Exception e) {
+                log.warn("dbaccess: 密码来源解析异常（按未命中继续）: source={}", source.getClass().getSimpleName());
+            }
         }
         return Optional.empty();
     }

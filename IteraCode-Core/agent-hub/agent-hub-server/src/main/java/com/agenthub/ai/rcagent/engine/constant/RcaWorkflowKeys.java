@@ -41,6 +41,18 @@ public final class RcaWorkflowKeys {
     public static final String RETRIEVAL_CONTEXT = "retrieval_context";
     /** SQL 规划输出（查询目标拆分） */
     public static final String SQL_PLAN = "sql_plan";
+    /** 规划结构化要素：指标名（供归因建任务；规划未给出时不写入） */
+    public static final String PLAN_METRIC = "plan_metric";
+    /** 规划结构化要素：本期开始日期 yyyy-MM-dd */
+    public static final String PLAN_CURRENT_START = "plan_current_start";
+    /** 规划结构化要素：本期结束日期 yyyy-MM-dd */
+    public static final String PLAN_CURRENT_END = "plan_current_end";
+    /** 规划结构化要素：对比期开始日期 yyyy-MM-dd */
+    public static final String PLAN_BASE_START = "plan_base_start";
+    /** 规划结构化要素：对比期结束日期 yyyy-MM-dd */
+    public static final String PLAN_BASE_END = "plan_base_end";
+    /** 规划结构化要素：分组维度（JSON 数组字符串） */
+    public static final String PLAN_DIMENSIONS = "plan_dimensions";
     /** SQL 生成 Agent 输出（SQL 草案） */
     public static final String SQL_GENERATE = "sql_generate";
     /** 验证分级报告文本 */

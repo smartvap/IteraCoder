@@ -35,3 +35,16 @@ spring:
   h2:
     console:
       enabled: false
+
+agenthub:
+  workflow:
+    # 容器化部署（compose 使用 sqlite profile）：关闭 gitea 推送，避免缺少 GIT_TOKEN 环境变量导致启动失败
+    git:
+      enabled: false
+    # DinD 沙箱：compose 已将宿主机 /var/run/docker.sock 挂载进容器，沙箱直接复用宿主 Docker
+    sandbox:
+      docker-host: "unix:///var/run/docker.sock"
+      # 若改用 DinD sidecar（privileged docker:dind 服务），把 docker-host 改为 tcp://dind:2375 并置 dind-enabled: true
+      dind-enabled: false
+      # 沙箱容器是否联网（Maven 拉依赖需 true；纯内网离线环境改 false）
+      network-enabled: true

@@ -112,6 +112,17 @@
             <artifactId>assertj-core</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+          已删除的重复 lombok 声明（原代码原文，2026-11-30 移除）：
+          <dependency>
+              <groupId>org.projectlombok</groupId>
+              <artifactId>lombok</artifactId>
+              <scope>provided</scope>
+          </dependency>
+          问题：与上方 L93 处 lombok 声明（optional=true，版本由 spring-boot BOM 管理）重复，
+          触发 Maven WARNING：'dependencies.dependency' must be unique: org.projectlombok:lombok:jar。
+          更新时间：2026-11-30
+        -->
     </dependencies>
 
     <build>
