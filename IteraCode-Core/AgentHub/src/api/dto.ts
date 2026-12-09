@@ -44,6 +44,8 @@ export interface ModelConfig {
   url: string
   apiKey: string
   modelName: string
+  /** 【新增 2026-12-08】模型类型（后端 model_config.model_type：ollama=本地 / openai 等=网络 API），编辑回填用 */
+  modelType?: string
 }
 
 export interface DecomposeTask {

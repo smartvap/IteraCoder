@@ -17,6 +17,7 @@ declare module 'vue' {
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     SourceBrowserDialog: typeof import('./components/reverse/SourceBrowserDialog.vue')['default']
+    SourceViewDialog: typeof import('./components/reverse/SourceViewDialog.vue')['default']
     StageTimeline: typeof import('./components/reverse/StageTimeline.vue')['default']
     TableSchemaTree: typeof import('./components/TableSchemaTree.vue')['default']
     TaskProgressDrawer: typeof import('./components/TaskProgressDrawer.vue')['default']
