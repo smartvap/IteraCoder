@@ -59,6 +59,12 @@ public class DatabaseInitializer implements ApplicationRunner {
 
             // 追加字段（兼容旧表）
             addColumnIfNotExists(conn, "workflow_metadata", "remark", "VARCHAR(500) DEFAULT NULL COMMENT '备注'");
+            // 【修复 2026-12-08】模型配置统一存储：网络 API 配置并入模型配置管理（tb_model_config），
+            // 旧库的 model_config 表可能缺 base_url/api_key 列，幂等补列，避免保存/查询报错。
+            // 原代码：仅 workflow_metadata.remark 有补列逻辑（model_config 新建 DDL 已含两列，旧表无保障）。
+            // @author niezhuangzhuang
+            addColumnIfNotExists(conn, "model_config", "base_url", "VARCHAR(500) NULL COMMENT 'API地址'");
+            addColumnIfNotExists(conn, "model_config", "api_key", "VARCHAR(500) NULL COMMENT 'API Key'");
         } catch (Exception e) {
             log.error("数据库表初始化失败: {}", e.getMessage(), e);
         }

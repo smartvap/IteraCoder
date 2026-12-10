@@ -1,20 +1,35 @@
 package com.agenthub.ai.reverse.service;
-
 import com.agenthub.ai.reverse.config.ReverseProperties;
+
+import com.agenthub.ai.reverse.constant.ArtifactKind;
 import com.agenthub.ai.reverse.constant.ReverseStatus;
+// 【新增 2026-12-01】源码查看/下载的路径越界/文件缺失等业务拒绝须携带明确错误码返回
+import com.agenthub.ai.reverse.common.SourceAccessException;
 import com.agenthub.ai.reverse.dto.JobCreateRequest;
 import com.agenthub.ai.reverse.dto.JobLogResponse;
 import com.agenthub.ai.reverse.dto.SourceBrowseResult;
+// 【新增 2026-12-01】源码查看响应体（行内容+行号区间+截断标记）
+import com.agenthub.ai.reverse.dto.SourceViewResult;
+// 【新增 2026-12-01】源码目录树节点（详情页「项目模块」数据源）
+import com.agenthub.ai.reverse.dto.SourceTreeNode;
 import com.agenthub.ai.reverse.entity.ReverseArtifact;
+// 【新增 2026-12-01】删除作业需要按 job_id 删除类依赖边/LLM 模块分析/反编译单元三张关联表（其余四张原有）
+import com.agenthub.ai.reverse.entity.ReverseClassEdge;
 import com.agenthub.ai.reverse.entity.ReverseClassInfo;
 import com.agenthub.ai.reverse.entity.ReverseJob;
+import com.agenthub.ai.reverse.entity.ReverseModule;
 import com.agenthub.ai.reverse.entity.ReverseReceipt;
 import com.agenthub.ai.reverse.entity.ReverseToolCall;
+import com.agenthub.ai.reverse.entity.ReverseUnit;
 import com.agenthub.ai.reverse.mapper.ReverseArtifactMapper;
+// 【新增 2026-12-01】删除作业需要操作类依赖边/LLM 模块分析/反编译单元三个 mapper（其余五个原有）
+import com.agenthub.ai.reverse.mapper.ReverseClassEdgeMapper;
 import com.agenthub.ai.reverse.mapper.ReverseClassMapper;
 import com.agenthub.ai.reverse.mapper.ReverseJobMapper;
+import com.agenthub.ai.reverse.mapper.ReverseModuleMapper;
 import com.agenthub.ai.reverse.mapper.ReverseReceiptMapper;
 import com.agenthub.ai.reverse.mapper.ReverseToolCallMapper;
+import com.agenthub.ai.reverse.mapper.ReverseUnitMapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -22,9 +37,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+// 【新增 2026-12-01】删除作业在事务内删除全部关联表数据；磁盘目录清理注册 afterCommit（事务提交成功后才删）
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -68,6 +89,15 @@ public class ReverseJobService {
     /** 【新增 2026-11-24】包文件后缀（浏览目录时识别部署包；小写比较） */
     private static final String[] PACKAGE_EXTENSIONS = {".tar.gz", ".tgz", ".jar", ".war", ".zip"};
 
+    /** 【新增 2026-12-01】源码查看单次返回行数上限（超出截断并标记 truncated） */
+    private static final int SOURCE_VIEW_MAX_LINES = 5000;
+
+    /** 【新增 2026-12-01】源码查看单次返回字节上限（约 1MB，粗粒度保护超长行） */
+    private static final long SOURCE_VIEW_MAX_BYTES = 1024L * 1024L;
+
+    /** 【新增 2026-12-01】允许在线查看的文本源码后缀白名单（小写比较；反编译输出为 .java，另放开常见文本配置） */
+    private static final String[] SOURCE_VIEW_EXTENSIONS = {".java", ".xml", ".properties", ".txt", ".md", ".yml", ".yaml", ".sql"};
+
     /** 【新增 2026-11-24】packages 列表 JSON 序列化（线程安全，仅 writeValueAsString 无日期等复杂类型） */
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -76,6 +106,11 @@ public class ReverseJobService {
     private final ReverseArtifactMapper artifactMapper;
     private final ReverseClassMapper classMapper;
     private final ReverseToolCallMapper toolCallMapper;
+    // 【新增 2026-12-01】删除作业需要按 job_id 清空反编译单元/类依赖边/LLM 模块分析三张关联表；
+    // 原代码：无这三个字段（此前无删除功能，仅 Runner 内部 cleanDerived 用到其中三个 mapper）
+    private final ReverseUnitMapper unitMapper;
+    private final ReverseClassEdgeMapper edgeMapper;
+    private final ReverseModuleMapper moduleMapper;
     private final ReverseProperties properties;
     /** 【新增 2026-11-30】流水线 Runner（B-04）：create/rerun 成功后提交异步执行 */
     private final ReversePipelineRunner runner;
@@ -88,6 +123,10 @@ public class ReverseJobService {
                              ReverseArtifactMapper artifactMapper,
                              ReverseClassMapper classMapper,
                              ReverseToolCallMapper toolCallMapper,
+                             // 【新增 2026-12-01】构造器新增三个关联表 mapper 参数（配合删除作业功能注入）
+                             ReverseUnitMapper unitMapper,
+                             ReverseClassEdgeMapper edgeMapper,
+                             ReverseModuleMapper moduleMapper,
                              ReverseProperties properties,
                              ReversePipelineRunner runner) {
         this.jobMapper = jobMapper;
@@ -95,6 +134,9 @@ public class ReverseJobService {
         this.artifactMapper = artifactMapper;
         this.classMapper = classMapper;
         this.toolCallMapper = toolCallMapper;
+        this.unitMapper = unitMapper;
+        this.edgeMapper = edgeMapper;
+        this.moduleMapper = moduleMapper;
         this.properties = properties;
         this.runner = runner;
     }
@@ -459,6 +501,91 @@ public class ReverseJobService {
     }
 
     /**
+     * 【新增 2026-12-01】删除历史作业：事务内按 job_id 删除作业及全部关联表记录，
+     * 事务提交成功后清理该作业的 workDir 磁盘目录。
+     * 功能与原因：原代码无删除能力，历史作业（qa-/verify- 前缀测试作业、失败/取消作业等）
+     * 只能取消或重跑，无法从列表清理，作业与 tb_reverse_* 关联数据（回执/产物/类索引/
+     * 依赖边/模块分析/工具调用审计/反编译单元）越积越多。新增本端点一次性级联清理。
+     * 实现要点：
+     * <ul>
+     *   <li>作业不存在抛 IllegalArgumentException（Controller 统一转 code=500 明确错误）。</li>
+     *   <li>RUNNING/QUEUED 删除前先销毁流水线进程树（{@link ReversePipelineRunner#destroyProcess}，
+     *       防止删除后子进程继续写库/写文件；QUEUED 由 run() 入口状态检查跳过，幂等安全）。</li>
+     *   <li>关联表 7 张全删（receipt/artifact/unit/class/class_edge/module/tool_call），
+     *       表清单以 src/main/resources/sql/reverse/reverse_init.sql 为准逐表核对，不漏表。</li>
+     *   <li>workDir 磁盘清理放在事务提交后（afterCommit）：防提交失败但目录已删的数据/文件不一致；
+     *       删除前校验目录在配置的 workRoot（agenthub.reverse.work-root）内且不是根目录本身
+     *       （防路径逃逸误删根目录或其他目录），只删该作业自己的 workDir；
+     *       删除失败仅记 warn 日志不阻断（数据库已清，残留目录不影响功能）。</li>
+     * </ul>
+     * 原代码：无此方法。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    @Transactional
+    public void delete(Long id) {
+        ReverseJob job = getById(id);
+        // RUNNING 时先销毁流水线进程树（QUEUED 时为空操作，run() 入口状态检查会跳过已删除作业）
+        runner.destroyProcess(id);
+        // 事务内按 job_id 删除全部关联表（表清单与 reverse_init.sql 一致，含 job_id 可空的 tool_call）
+        receiptMapper.delete(new QueryWrapper<ReverseReceipt>().eq("job_id", id));
+        artifactMapper.delete(new QueryWrapper<ReverseArtifact>().eq("job_id", id));
+        unitMapper.delete(new QueryWrapper<ReverseUnit>().eq("job_id", id));
+        classMapper.delete(new QueryWrapper<ReverseClassInfo>().eq("job_id", id));
+        edgeMapper.delete(new QueryWrapper<ReverseClassEdge>().eq("job_id", id));
+        moduleMapper.delete(new QueryWrapper<ReverseModule>().eq("job_id", id));
+        toolCallMapper.delete(new QueryWrapper<ReverseToolCall>().eq("job_id", id));
+        jobMapper.deleteById(id);
+        log.info("[reverse] 作业已删除(含关联数据): jobId={}, jobNo={}, workDir={}",
+                id, job.getJobNo(), job.getWorkDir());
+        // 磁盘目录清理注册到事务提交成功后执行（提交失败则不删文件，保持数据/文件一致）
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    cleanupWorkDir(job);
+                }
+            });
+        }
+    }
+
+    /**
+     * 【新增 2026-12-01】清理作业工作目录：删除前校验路径在配置的 workRoot 根目录内
+     * （toAbsolutePath+normalize 后 startsWith，防路径逃逸），且不允许等于根目录本身
+     * （防误删整个工作区），只删该作业自己的 workDir（Runner 生成的形态为 {workRoot}/{jobNo}）；
+     * 逐文件倒序删除（先文件后目录），任一文件删除失败仅记 warn 日志继续（数据库已清，不阻断）。
+     * 原代码：无此方法。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    private void cleanupWorkDir(ReverseJob job) {
+        String workDir = job.getWorkDir();
+        if (workDir == null || workDir.isBlank()) {
+            return;
+        }
+        Path dir = Paths.get(workDir).toAbsolutePath().normalize();
+        Path root = Paths.get(properties.getWorkRoot()).toAbsolutePath().normalize();
+        if (!dir.startsWith(root) || dir.equals(root)) {
+            log.warn("[reverse] 作业 workDir 不在配置根目录内，跳过磁盘清理: jobNo={}, workDir={}, workRoot={}",
+                    job.getJobNo(), workDir, root);
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException e) {
+                    log.warn("[reverse] 删除工作目录文件失败(不阻断): path={}, 原因: {}", p, e.getMessage());
+                }
+            });
+            log.info("[reverse] 作业工作目录已清理: jobNo={}, workDir={}", job.getJobNo(), dir);
+        } catch (IOException e) {
+            log.warn("[reverse] 作业工作目录清理失败(不阻断): jobNo={}, workDir={}, 原因: {}",
+                    job.getJobNo(), workDir, e.getMessage());
+        }
+    }
+
+    /**
      * 阶段回执列表：按 stage 执行顺序返回
      * （复用 B-01/B-02 既有 {@link ReverseReceiptMapper#listByJob}，按 id 升序即写入顺序）。
      */
@@ -471,10 +598,25 @@ public class ReverseJobService {
      * 产物列表：previewable 由 kind 是否为 HTML_* 判断
      * （HTML_ARCHIFY/HTML_TREE/HTML_STANDALONE，另含 PREVIEW_PNG，见 ArtifactKind.isPreviewable）。
      * 复用 B-01/B-02 既有 {@link ReverseArtifactMapper#listByJob}。
+     * 【修复 2026-12-01】原代码直接返回 mapper 结果，实体无 previewable 字段也未计算，
+     * 问题：注释声称「previewable 由 kind 判断」但实现缺失，响应恒无该字段，
+     *       前端 ReverseGraphView filter(a => a.previewable) 恒为空，结构图页无法预览
+     *       （作业 31 实测 HTML_STANDALONE 1.5MB 已挂载却显示「暂无可预览的结构图」）。
+     * 修复：遍历按 {@link ArtifactKind#isPreviewable()} 回填（未知 kind 容错为 false）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
      */
     public List<ReverseArtifact> artifacts(Long jobId) {
         getById(jobId);
-        return artifactMapper.listByJob(jobId);
+        List<ReverseArtifact> list = artifactMapper.listByJob(jobId);
+        for (ReverseArtifact a : list) {
+            try {
+                a.setPreviewable(ArtifactKind.valueOf(a.getKind()).isPreviewable());
+            } catch (Exception e) {
+                a.setPreviewable(false);
+            }
+        }
+        return list;
     }
 
     /**
@@ -513,6 +655,231 @@ public class ReverseJobService {
                 ? CLASS_SEARCH_DEFAULT_LIMIT
                 : Math.min(Math.max(limit, 1), CLASS_SEARCH_MAX_LIMIT);
         return classMapper.search(jobId, kw == null ? "" : kw.trim(), capped);
+    }
+
+    /**
+     * 【新增 2026-12-01】在线查看反编译源码：按类索引 filePath（相对作业 workDir/src-decompiled）
+     * 读取文本行，返回不带行号的内容（前端按 startLine 基准编号）。
+     * 安全（复用 {@link #cleanupWorkDir} 的 normalize+startsWith 校验模式）：
+     * <ul>
+     *   <li>resolve+normalize 后必须 startsWith(srcRoot) 且不等于 srcRoot（防 ../ 与绝对路径逃逸）；
+     *       resolve 对绝对路径入参直接返回入参本身，同样被 startsWith 拦截；</li>
+     *   <li>仅允许文本源码后缀白名单（{@link #SOURCE_VIEW_EXTENSIONS}）；</li>
+     *   <li>错误经 {@link SourceAccessException} 返回明确业务错误码，信息只含相对路径，不泄露绝对路径。</li>
+     * </ul>
+     * 大文件保护：单次最多 {@link #SOURCE_VIEW_MAX_LINES} 行且约 {@link #SOURCE_VIEW_MAX_BYTES} 字节，
+     * 超出截断并标记 truncated（约 1MB/5000 行为粗粒度上限，行数上限为主保护）。
+     * 原代码：无此方法（此前类检索仅返回 filePath/startLine/endLine，无在线查看能力）。
+     * @param filePath 相对 src-decompiled 的文件路径（类索引 ReverseClassInfo.filePath）
+     * @param startLine 起始行（1-based，可空=从头）
+     * @param endLine 结束行（含，可空=至文件尾或行数上限）
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    public SourceViewResult viewSource(Long jobId, String filePath, Integer startLine, Integer endLine) {
+        ReverseJob job = getById(jobId);
+        Path root = requireSourceRoot(job);
+        if (filePath == null || filePath.isBlank()) {
+            throw new SourceAccessException(400, "源码文件路径不能为空");
+        }
+        String rel = filePath.trim();
+        Path target = root.resolve(rel).normalize();
+        // 路径逃逸校验：normalize 消解 ../，startsWith(root) 且不等于 root 拦截越界（与 cleanupWorkDir 同款）
+        if (!target.startsWith(root) || target.equals(root)) {
+            throw new SourceAccessException(403, "非法源码路径（越界或不允许访问）");
+        }
+        if (!isViewableText(rel)) {
+            throw new SourceAccessException(415, "仅支持查看文本源码文件: " + rel);
+        }
+        if (!Files.isRegularFile(target)) {
+            throw new SourceAccessException(404, "源码文件不存在: " + rel);
+        }
+        long total;
+        try {
+            total = countLines(target);
+        } catch (IOException e) {
+            throw new SourceAccessException(500, "读取源码失败: " + rel);
+        }
+        if (total <= 0) {
+            return new SourceViewResult(rel, 0, 1, 0, false, List.of());
+        }
+        int s = startLine == null ? 1 : Math.max(1, startLine);
+        if (s > total) {
+            throw new SourceAccessException(400, "startLine 超出文件总行数(" + total + "): " + rel);
+        }
+        int requestedEnd = endLine == null ? Integer.MAX_VALUE : endLine;
+        int e = (int) Math.min(total,
+                Math.min((long) s + SOURCE_VIEW_MAX_LINES - 1, Math.max(s, requestedEnd)));
+        List<String> lines;
+        try {
+            lines = readLines(target, s, e);
+        } catch (IOException ex) {
+            throw new SourceAccessException(500, "读取源码失败: " + rel);
+        }
+        // 约 1MB 字节保护：按行累计超出即截断（ponytail: 粗粒度字节预算，超长行场景足够；精确分页后续按需）
+        long bytes = 0;
+        int kept = lines.size();
+        for (int i = 0; i < lines.size(); i++) {
+            bytes += lines.get(i).getBytes(StandardCharsets.UTF_8).length + 1;
+            if (bytes > SOURCE_VIEW_MAX_BYTES) {
+                kept = i;
+                break;
+            }
+        }
+        boolean truncated = kept < lines.size();
+        if (truncated) {
+            lines = lines.subList(0, kept);
+            e = s + kept - 1;
+        }
+        // 行数上限截断或本次未展示到文件尾 → 标记 truncated（前端提示）
+        truncated = truncated || (e < total && (endLine == null || requestedEnd > e));
+        return new SourceViewResult(rel, total, s, e, truncated, lines);
+    }
+
+    /**
+     * 【新增 2026-12-01】源码包下载前置校验：作业存在、src-decompiled 目录存在且至少含一个 .java，
+     * 返回源码根目录与作业号（zip 命名用）。打包本身由 Controller 以 StreamingResponseBody
+     * 流式进行（不落盘临时文件）。
+     * 原代码：无此方法（此前产物下载仅支持已登记 artifacts）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    public SourceZipInfo prepareSourceZip(Long jobId) {
+        ReverseJob job = getById(jobId);
+        Path root = requireSourceRoot(job);
+        long count;
+        try (Stream<Path> walk = Files.walk(root)) {
+            count = walk.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().toLowerCase().endsWith(".java"))
+                    .count();
+        } catch (IOException e) {
+            throw new SourceAccessException(500, "扫描反编译源码目录失败: jobNo=" + job.getJobNo());
+        }
+        if (count == 0) {
+            throw new SourceAccessException(404, "该作业反编译源码为空，无可下载内容: jobNo=" + job.getJobNo());
+        }
+        return new SourceZipInfo(root, job.getJobNo());
+    }
+
+    /** 【新增 2026-12-01】源码打包信息：src-decompiled 根目录 + 作业号（zip 文件名用） */
+    public record SourceZipInfo(Path srcRoot, String jobNo) {
+    }
+
+    /**
+     * 【新增 2026-12-01】反编译源码目录树（详情页「项目模块」数据源）：
+     * 遍历作业 src-decompiled 目录（复用 {@link #requireSourceRoot} 定位），返回嵌套树，
+     * 仅含目录与 .java 文件；目录在前文件在后、各自按名排序（不区分大小写）；
+     * 一次性返回整棵树（几百~几千节点 JSON 可接受，不做懒加载）。
+     * 安全：路径由服务端从 src-decompiled 根目录遍历生成（不接受外部路径入参），无逃逸风险；
+     * 叶子 path 为相对 src-decompiled 的 / 分隔路径，可直接传给 {@link #viewSource} 查看源码。
+     * 空数据：src-decompiled 缺失由 requireSourceRoot 抛 404；目录存在但无任何 .java
+     * （空树）抛 {@link SourceAccessException}(404)，前端显示「该作业无源码数据，重跑后可用」空态。
+     * 原代码：无此方法（此前源码仅能通过类检索行号区间查看，用户反馈不直观）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    public SourceTreeNode sourceTree(Long jobId) {
+        ReverseJob job = getById(jobId);
+        Path root = requireSourceRoot(job);
+        SourceTreeNode tree = buildDirNode(root, "");
+        if (tree.getChildren().isEmpty()) {
+            throw new SourceAccessException(404, "该作业反编译源码为空(src-decompiled 下无 .java): jobNo=" + job.getJobNo());
+        }
+        return tree;
+    }
+
+    /**
+     * 【新增 2026-12-01】递归构建目录树节点：仅保留子目录与 .java 文件；
+     * 无任何 .java 后代的空目录剪掉（树里只留可导航到源码的节点），
+     * 因此「根节点 children 为空」等价于「整棵树无 .java」。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    private SourceTreeNode buildDirNode(Path dir, String relPath) {
+        SourceTreeNode node = new SourceTreeNode(
+                relPath.isEmpty() ? "src-decompiled" : String.valueOf(dir.getFileName()), relPath, true, new ArrayList<>());
+        List<SourceTreeNode> dirs = new ArrayList<>();
+        List<SourceTreeNode> files = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(dir)) {
+            for (java.util.Iterator<Path> it = stream.iterator(); it.hasNext(); ) {
+                Path p = it.next();
+                String name = String.valueOf(p.getFileName());
+                String childRel = relPath.isEmpty() ? name : relPath + "/" + name;
+                if (Files.isDirectory(p)) {
+                    SourceTreeNode childDir = buildDirNode(p, childRel);
+                    if (!childDir.getChildren().isEmpty()) {
+                        dirs.add(childDir);
+                    }
+                } else if (Files.isRegularFile(p) && name.toLowerCase().endsWith(".java")) {
+                    files.add(new SourceTreeNode(name, childRel, false, new ArrayList<>()));
+                }
+            }
+        } catch (IOException e) {
+            // 错误信息只含相对路径，不泄露服务器绝对路径
+            throw new SourceAccessException(500, "读取反编译源码目录失败: " + relPath);
+        }
+        Comparator<SourceTreeNode> byName = Comparator.comparing(SourceTreeNode::getName, String.CASE_INSENSITIVE_ORDER);
+        dirs.sort(byName);
+        files.sort(byName);
+        node.getChildren().addAll(dirs);
+        node.getChildren().addAll(files);
+        return node;
+    }
+
+    /**
+     * 【新增 2026-12-01】定位作业反编译源码根目录（workDir/src-decompiled）并校验存在；
+     * 无 workDir 或目录缺失抛 {@link SourceAccessException}(404)。
+     * 原代码：无此方法。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-01
+     */
+    private Path requireSourceRoot(ReverseJob job) {
+        String workDir = job.getWorkDir();
+        if (workDir == null || workDir.isBlank()) {
+            throw new SourceAccessException(404, "该作业无工作目录（可能已被清理）: jobNo=" + job.getJobNo());
+        }
+        Path root = Paths.get(workDir, "src-decompiled").toAbsolutePath().normalize();
+        if (!Files.isDirectory(root)) {
+            throw new SourceAccessException(404, "该作业无反编译源码目录(src-decompiled): jobNo=" + job.getJobNo());
+        }
+        return root;
+    }
+
+    /** 【新增 2026-12-01】源码路径后缀白名单判断（小写比较） */
+    private static boolean isViewableText(String path) {
+        String lower = path.toLowerCase();
+        for (String ext : SOURCE_VIEW_EXTENSIONS) {
+            if (lower.endsWith(ext)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 【新增 2026-12-01】统计文本文件总行数（逐行流式计数，内容不驻留内存） */
+    private static long countLines(Path file) throws IOException {
+        try (BufferedReader br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            long n = 0;
+            while (br.readLine() != null) {
+                n++;
+            }
+            return n;
+        }
+    }
+
+    /** 【新增 2026-12-01】读取 [start,end] 行区间（1-based 含）：跳过 start 前内容，流式读取 */
+    private static List<String> readLines(Path file, int start, int end) throws IOException {
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            for (int i = 1; i < start && br.readLine() != null; i++) {
+                // 跳过 start 之前的行
+            }
+            String line;
+            while (lines.size() < end - start + 1 && (line = br.readLine()) != null) {
+                lines.add(line);
+            }
+        }
+        return lines;
     }
 
     /**

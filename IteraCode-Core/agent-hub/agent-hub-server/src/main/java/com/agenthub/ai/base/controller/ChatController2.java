@@ -3,11 +3,14 @@ package com.agenthub.ai.base.controller;
 import com.agenthub.ai.base.common.ApplicationConstant;
 import com.agenthub.ai.base.common.BaseResponse;
 import com.agenthub.ai.base.common.ResultUtils;
+import com.agenthub.ai.base.entity.ModelConfigEntity;
 import com.agenthub.ai.base.logger.ConversationLogger;
 import com.agenthub.ai.base.config.ModelConfigProperties;
 import com.agenthub.ai.base.context.BaseContext;
+import com.agenthub.ai.base.mapper.ModelConfigMapper;
 import com.agenthub.ai.base.service.TokenUsageService;
 import com.agenthub.ai.base.service.SensitiveWordService;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.swagger.v3.oas.annotations.Operation;
@@ -43,6 +46,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -96,6 +100,9 @@ public class ChatController2 {
     private final TokenUsageService tokenUsageService;
     private final ApplicationContext applicationContext;
     private final SensitiveWordService sensitiveWordService;
+
+    /** 【新增 2026-12-08】模型配置管理 Mapper（tb_model_config）：对话模型列表合并与调用链路生效 */
+    private final ModelConfigMapper modelConfigMapper;
 
     /**
      * 流式对话接口
@@ -162,10 +169,44 @@ public class ChatController2 {
         final int[] completionTokensHolder = {0};
 
         Flux<ServerSentEvent<String>> flux;
-        if (isLocal || apiUrl.isEmpty()) {
+        // 【修改 2026-12-08】网络 API 调用链路生效：显式参数优先，其次按模型名匹配模型配置管理
+        // （tb_model_config）启用的网络 API 配置，动态创建 OpenAI 兼容 ChatModel（复用
+        // ChatController.findChatClient 已验证的动态创建写法），确保配置的网络 API 真正用于对话。
+        // 原代码：if (isLocal || apiUrl.isEmpty()) → 本地 Ollama；else → handleRemoteStream 仅按
+        //         {model}ChatModel Bean 名查找 yml 注册模型，请求参数 apiUrl/apiKey 被完全忽略，
+        //         tb_model_config 配置的网络 API 模型选了必走本地 Ollama（模型不存在直接报错）或
+        //         Bean 查不到静默返回 done，配置的网络 API 对话不生效。
+        // 说明：显式参数优先对齐 SystemSettingController（/system/model-api/models）「显式参数优先」惯例。
+        // 【修改 2026-12-08】模型配置管理（tb_model_config）配置优先于前端显式参数：
+        // 原代码：if (!isLocal && apiUrl 非空) → 一律用前端显式传的 apiUrl/apiKey 动态创建网络
+        //         ChatClient；else → findActiveNetworkConfig(model) 命中配置才走配置链路。
+        // 问题：对话页 network 模式显式传的 apiKey 来自前端本地存储（过期或为空时后端用
+        //       "ollama" 占位），teleai 网关返回 401 Unauthorized（日志 15:19:05 实证
+        //       WebClientResponseException$Unauthorized from POST .../v1/chat/completions），
+        //       而模型配置管理里保存的有效 apiKey 被忽略——同一模型不带显式参数走配置链路
+        //       完全正常（15:21 实证 1.2 秒返回内容）。
+        // 说明：模型名命中 tb_model_config 启用的网络配置时一律以配置为准（baseUrl+apiKey
+        //       成对使用，模型配置管理界面是网络 API 凭据的权威来源）；未命中才回退显式参数，
+        //       保留「显式参数优先」惯例对未入库模型的原有行为。
+        // @author niezhuangzhuang
+        // 更新时间: 2026-12-08
+        ModelConfigEntity networkConfig = findActiveNetworkConfig(model);
+        if (networkConfig != null) {
+            // 模型名命中模型配置管理启用的网络 API 配置 → 用其 baseUrl/apiKey 调用
+            log.info("命中模型配置管理(tb_model_config)的网络 API 配置: model={}, baseUrl={}",
+                    model, networkConfig.getBaseUrl());
+            flux = handleRemoteStream(model, message, messagesJson, lang, requestStart,
+                    buildNetworkChatModel(networkConfig.getModelName(),
+                            networkConfig.getBaseUrl(), networkConfig.getApiKey()));
+        } else if (!isLocal && apiUrl != null && !apiUrl.isEmpty()) {
+            // 未命中配置且前端显式传了 apiUrl/apiKey（对话页 network 模式）→ 用请求参数动态创建
+            log.info("使用请求参数动态创建网络 API ChatClient: model={}, baseUrl={}", model, apiUrl);
+            flux = handleRemoteStream(model, message, messagesJson, lang, requestStart,
+                    buildNetworkChatModel(model, apiUrl, apiKey));
+        } else if (isLocal || apiUrl.isEmpty()) {
             flux = handleLocalStream(model, message, messagesJson, requestStart, lang, effectiveOllamaUrl, maxTokens);
         } else {
-            flux = handleRemoteStream(model, message, messagesJson, lang, requestStart);
+            flux = handleRemoteStream(model, message, messagesJson, lang, requestStart, null);
         }
 
         // 拦截 stats 事件提取 token 数
@@ -434,22 +475,33 @@ public class ChatController2 {
      * @param messagesJson 历史消息 JSON 数组
      * @param lang         语言参数
      * @param requestStart 请求开始时间戳
+     * @param explicitModel 显式传入的 ChatModel（【新增 2026-12-08】网络 API 动态创建的模型；
+     *                      为 null 时保持原行为——按 {model}ChatModel Bean 名查找 yml 注册模型）
      * @return SSE 事件流
      */
     private Flux<ServerSentEvent<String>> handleRemoteStream(String model, String message,
-                                 String messagesJson, String lang, long requestStart) {
+                                 String messagesJson, String lang, long requestStart, ChatModel explicitModel) {
         long streamStart = System.currentTimeMillis();
         AtomicInteger chunkCount = new AtomicInteger(0);
         StringBuilder fullContent = new StringBuilder();
         StringBuilder fullReasoning = new StringBuilder();
+        // 【新增 2026-12-08】标记本流是否已透传过错误事件（避免下方空输出守卫重复提示）
+        AtomicBoolean remoteErrorEmitted = new AtomicBoolean(false);
 
         // 从 Spring 容器获取注册的 ChatModel Bean
-        ChatModel chatModel;
-        try {
-            chatModel = applicationContext.getBean(model + "ChatModel", ChatModel.class);
-        } catch (Exception e) {
-            log.error("OpenAI 模型 '{}' 未在 LLMConfig 中注册: {}", model, e.getMessage());
-            return Flux.just(DONE_EVENT);
+        // 【修改 2026-12-08】支持显式传入网络 API 动态创建的 ChatModel
+        // 原代码：ChatModel chatModel; try { chatModel = applicationContext.getBean(model + "ChatModel", ChatModel.class); }
+        //         catch → 返回 Flux.just(DONE_EVENT)。
+        // 问题：仅按 Bean 名查找 yml 注册模型，请求参数 apiUrl/apiKey 与 tb_model_config 网络配置
+        //       无法进入远程链路，配置的网络 API 对话不生效（查不到 Bean 时静默 done）。
+        ChatModel chatModel = explicitModel;
+        if (chatModel == null) {
+            try {
+                chatModel = applicationContext.getBean(model + "ChatModel", ChatModel.class);
+            } catch (Exception e) {
+                log.error("OpenAI 模型 '{}' 未在 LLMConfig 中注册: {}", model, e.getMessage());
+                return Flux.just(DONE_EVENT);
+            }
         }
 
         List<Map<String, String>> messagesList = buildMessages(message, messagesJson, lang);
@@ -505,6 +557,46 @@ public class ChatController2 {
                     }
                     return events.isEmpty() ? Flux.empty() : Flux.fromIterable(events);
                 })
+                // 【新增 2026-12-08】错误信息透传：把上游真实失败原因带回前端对话气泡
+                // 原代码：.doOnError(err -> log.error("===== [Remote] 请求失败: {} =====", err.getMessage()));
+                // 问题：doOnError 仅记日志不拦截异常，WebClientResponseException（teleai 401、
+                //       Ollama 显存不足 500 等）直接冒泡到 GlobalExceptionHandler，前端 SSE 收到
+                //       不透明的 500 JSON「系统异常」，看不到具体原因（日志 15:19:05 实证）。
+                // 说明：转为可见的 content 事件 + 提取网关返回的 error.message，之后正常走
+                //       concatWithValues 的 stats/done 收尾，前端在聊天气泡中直接看到失败原因。
+                // @author niezhuangzhuang
+                // 更新时间: 2026-12-08
+                .onErrorResume(err -> {
+                    log.error("===== [Remote] 请求失败: {} =====", err.toString());
+                    remoteErrorEmitted.set(true);
+                    String reason = resolveRemoteErrorMessage(err);
+                    try {
+                        return Flux.just(ServerSentEvent.<String>builder()
+                                .event("content")
+                                .data(JSON.writeValueAsString("【模型调用失败】" + reason)).build());
+                    } catch (com.fasterxml.jackson.core.JsonProcessingException je) {
+                        return Flux.just(ServerSentEvent.<String>builder()
+                                .event("content").data("\"模型调用失败\"").build());
+                    }
+                })
+                // 【新增 2026-12-08】空输出守卫：部分网关以 HTTP 200 在流内返回 {"error":{...}}
+                // （如 Ollama 显存不足），Spring AI 解析为空 chunk 后静默完成，前端表现为
+                // 「一直转圈后没有任何回复、也无报错」（日志 15:27:35 实证 26 秒 0 内容块完成）。
+                // 说明：流正常结束但零内容且未透传过错误时，补发一条可见的提示事件。
+                .concatWith(Flux.defer(() -> {
+                    if (remoteErrorEmitted.get() || chunkCount.get() > 0) {
+                        return Flux.empty();
+                    }
+                    log.warn("===== [Remote] 流结束但无任何内容输出（上游可能返回了错误 JSON 或空响应）=====");
+                    try {
+                        return Flux.just(ServerSentEvent.<String>builder()
+                                .event("content")
+                                .data(JSON.writeValueAsString(
+                                        "【模型未返回内容】网络 API 流式响应为空，请检查模型服务状态或稍后重试")).build());
+                    } catch (com.fasterxml.jackson.core.JsonProcessingException je) {
+                        return Flux.empty();
+                    }
+                }))
                 .concatWithValues(
                     buildStatsEvent(promptTokensHolder[0], completionTokensHolder[0]),
                     DONE_EVENT
@@ -515,8 +607,35 @@ public class ChatController2 {
                     log.info("模型: {}, 内容块数: {}", model, chunkCount.get());
                     log.info("prompt_tokens: {}, completion_tokens: {}", promptTokensHolder[0], completionTokensHolder[0]);
                     log.info("流式耗时: {} ms", elapsed);
-                })
-                .doOnError(err -> log.error("===== [Remote] 请求失败: {} =====", err.getMessage()));
+                });
+
+    }
+
+    /**
+     * 【新增 2026-12-08】从远程调用异常中提取可读的错误原因（HTTP 状态 + 网关返回的 error.message）。
+     * 兼容 OpenAI 风格 {"error":{"message":"..."}} 与 Ollama 风格 {"error":{"message":...}}；
+     * 解析失败时回退为响应体截断片段或异常消息。
+     *
+     * @author niezhuangzhuang
+     * 更新时间: 2026-12-08
+     */
+    private String resolveRemoteErrorMessage(Throwable err) {
+        if (err instanceof org.springframework.web.reactive.function.client.WebClientResponseException wcre) {
+            String body = wcre.getResponseBodyAsString();
+            String detail = null;
+            try {
+                JsonNode em = JSON.readTree(body).path("error").path("message");
+                if (!em.isMissingNode() && !em.asText().isBlank()) {
+                    detail = em.asText();
+                }
+            } catch (Exception ignored) {
+            }
+            if (detail == null && body != null && !body.isBlank()) {
+                detail = body.length() > 300 ? body.substring(0, 300) + "..." : body;
+            }
+            return wcre.getStatusCode().toString() + (detail != null ? " — " + detail : "");
+        }
+        return err.getMessage() != null ? err.getMessage() : err.toString();
     }
 
     /** 构建 token 统计 SSE 事件，捕获 JSON 序列化异常 */
@@ -583,6 +702,9 @@ public class ChatController2 {
     /**
      * 获取可用模型列表
      *
+     * <p>【修改 2026-12-08】返回内容追加模型配置管理（tb_model_config）中启用的网络 API 模型
+     * （source=network），与本地 Ollama / yml 云端模型并列展示。</p>
+     *
      * @param apiUrl 远程 API 地址（为空则查询本地 Ollama）
      * @param apiKey 远程 API 密钥
      * @return 模型信息列表
@@ -610,7 +732,100 @@ public class ChatController2 {
                 }
             }
         } catch (Exception ignored) {}
+        // 【新增 2026-12-08】合并模型配置管理（tb_model_config）中启用的网络 API 模型，
+        // 与 Ollama/yml 模型并列展示（source=network，label 用配置名）。
+        // 原代码：仅输出 Ollama 本地模型与 yml spring.ai.models[] 的 openai 条目。
+        // 问题：模型配置管理（tb_model_config）配置的网络 API 模型永远不会出现在对话模型列表，
+        //       用户配置后无处选用（对话页模型列表只有 GLM 等云端/本地模型）。
+        try {
+            List<ModelConfigEntity> cfgs = modelConfigMapper.selectList(new LambdaQueryWrapper<ModelConfigEntity>()
+                    .in(ModelConfigEntity::getModelType, "openai", "network")
+                    .eq(ModelConfigEntity::getIsActive, 1)
+                    .orderByAsc(ModelConfigEntity::getId));
+            for (ModelConfigEntity cfg : cfgs) {
+                if (cfg.getModelName() == null || cfg.getModelName().isBlank()
+                        || cfg.getBaseUrl() == null || cfg.getBaseUrl().isBlank()) {
+                    continue;
+                }
+                // 【修改 2026-12-08】去重范围限定为非 Ollama 来源（网络/云端条目之间同名只留一条）：
+                // 原代码：boolean exists = models.stream().anyMatch(m -> m.name().equals(cfg.getModelName()));
+                // 问题：配置的网络 API 模型与本地 Ollama 已安装模型同名时（如配置本机 Ollama /v1 的
+                //       qwen35-9b:latest，而 /api/tags 也有 qwen35-9b:latest），配置条目被去重吞掉，
+                //       列表看不到配置的网络 API 模型，违背「配置的网络 API 模型出现在对话列表」目标。
+                // 说明：与 Ollama 本地条目同名不视为重复——配置条目 label 用配置名可区分，且按名发起
+                //       对话时后端 findActiveNetworkConfig 优先命中 tb_model_config 走网络 API。
+                boolean exists = models.stream()
+                        .anyMatch(m -> !"ollama".equals(m.source()) && m.name().equals(cfg.getModelName()));
+                if (!exists) {
+                    String label = (cfg.getConfigName() != null && !cfg.getConfigName().isBlank())
+                            ? cfg.getConfigName() : cfg.getModelName();
+                    models.add(new ModelInfo(cfg.getModelName(), label, "network", "网络API"));
+                }
+            }
+        } catch (Exception e) {
+            log.warn("合并模型配置管理(tb_model_config)的网络 API 模型失败: {}", e.getMessage());
+        }
         return models;
+    }
+
+    /**
+     * 【新增 2026-12-08】按对话请求的模型名查找模型配置管理（tb_model_config）中启用的网络 API 配置。
+     * 匹配规则：model_name 精确匹配，或 :latest 归一化后相等（Ollama 模型名默认带 :latest，
+     * 配置里可能不带 tag）；只匹配 model_type ∈ {openai, network} 且 is_active=1 且 base_url
+     * 非空的配置，id 升序取第一条命中。查询失败返回 null（回退原链路，不影响本地对话）。
+     */
+    private ModelConfigEntity findActiveNetworkConfig(String model) {
+        if (model == null || model.isBlank()) {
+            return null;
+        }
+        try {
+            List<ModelConfigEntity> cfgs = modelConfigMapper.selectList(new LambdaQueryWrapper<ModelConfigEntity>()
+                    .in(ModelConfigEntity::getModelType, "openai", "network")
+                    .eq(ModelConfigEntity::getIsActive, 1)
+                    .isNotNull(ModelConfigEntity::getBaseUrl)
+                    .ne(ModelConfigEntity::getBaseUrl, "")
+                    .orderByAsc(ModelConfigEntity::getId));
+            String target = model.trim().toLowerCase().replaceAll(":latest$", "");
+            for (ModelConfigEntity cfg : cfgs) {
+                if (cfg.getModelName() == null || cfg.getModelName().isBlank()) {
+                    continue;
+                }
+                if (cfg.getModelName().equals(model.trim())) {
+                    return cfg;
+                }
+                String cfgNorm = cfg.getModelName().trim().toLowerCase().replaceAll(":latest$", "");
+                if (!cfgNorm.isEmpty() && cfgNorm.equals(target)) {
+                    return cfg;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("查询模型配置管理(tb_model_config)的网络 API 配置失败: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    /**
+     * 【新增 2026-12-08】用网络 API 地址/密钥动态创建 OpenAI 兼容 ChatModel（模型配置管理的
+     * 网络 API 生效到对话调用链路的核心）。复用 ChatController.findChatClient 已验证的动态
+     * 创建写法：OpenAiApi.builder + OpenAiChatModel.builder；completionsPath 固定
+     * /chat/completions（实际请求 {baseUrl}/chat/completions，baseUrl 含 /v1 时即为
+     * /v1/chat/completions）；apiKey 为空时用 "ollama" 占位（OpenAiApi 要求非空 apiKey
+     * 构造请求头，本地 Ollama /v1 兼容 OpenAI 协议免密）。
+     *
+     * @param modelName 网络 API 侧模型名（OpenAI 协议 model 参数）
+     * @param baseUrl   网络 API 基础地址（如 http://localhost:11434/v1）
+     * @param apiKey    网络 API 密钥（可为空）
+     * @return OpenAI 兼容 ChatModel
+     */
+    private ChatModel buildNetworkChatModel(String modelName, String baseUrl, String apiKey) {
+        var apiBuilder = org.springframework.ai.openai.api.OpenAiApi.builder()
+                .apiKey(apiKey == null || apiKey.isBlank() ? "ollama" : apiKey)
+                .baseUrl(baseUrl);
+        apiBuilder.completionsPath("/chat/completions");
+        return org.springframework.ai.openai.OpenAiChatModel.builder()
+                .openAiApi(apiBuilder.build())
+                .defaultOptions(org.springframework.ai.openai.OpenAiChatOptions.builder().model(modelName).build())
+                .build();
     }
 
     /**
@@ -672,8 +887,16 @@ public class ChatController2 {
             }
             org.springframework.http.HttpEntity<?> entity = new org.springframework.http.HttpEntity<>(headers);
 
+            // 【修改 2026-12-08】/v1 路径去重：模型配置管理的 base_url 惯例已含 /v1（如
+            //       https://api-maas.teleai.com.cn/v1），原代码固定再拼 "/v1/models" 产生
+            //       /v1/v1/models → 远程 404。
+            // 原代码：ResponseEntity<Map<String, Object>> resp = rest.exchange(
+            //               baseUrl + "/v1/models", ...);
+            // 问题：base_url 已带 /v1 时双重拼接，远程模型列表必然拉取失败。
+            // 说明：兼容两种写法——已以 /v1 结尾直接拼 /models，否则拼 /v1/models。
+            String listUrl = baseUrl.endsWith("/v1") ? baseUrl + "/models" : baseUrl + "/v1/models";
             ResponseEntity<Map<String, Object>> resp = rest.exchange(
-                    baseUrl + "/v1/models",
+                    listUrl,
                     org.springframework.http.HttpMethod.GET,
                     entity,
                     (Class<Map<String, Object>>) (Class<?>) Map.class);
@@ -696,8 +919,16 @@ public class ChatController2 {
             log.info("远程 API 获取到 {} 个模型", result.size());
             return result;
         } catch (Exception e) {
-            log.error("获取远程模型列表失败: {}", e.getMessage());
-            throw new RuntimeException("无法连接远程 API: " + e.getMessage());
+            // 【修改 2026-12-08】远程列表拉取失败降级为空列表，不再抛异常中断整个 /chat2/models：
+            // 原代码：log.error(...); throw new RuntimeException("无法连接远程 API: " + e.getMessage());
+            // 问题：前端 network 模式会带 apiUrl 调本接口，远程 /v1/models 不可达（404/超时/网关
+            //       拒绝）时异常直接冒泡 → 整个接口 500 → 前端模型列表全空，连 tb_model_config
+            //       里配置的网络 API 模型也看不到（合并逻辑在抛异常处之后根本执行不到），
+            //       表现为「对话页/归因分析智能体无法加载配置的网络外部模型」。
+            // 说明：降级后继续执行下方 yml 云端与 tb_model_config 合并，配置的网络模型仍可见可选
+            //       （对话走 findActiveNetworkConfig 链路，不依赖本列表拉取结果）。
+            log.warn("获取远程模型列表失败（降级为空列表，继续合并配置的网络 API 模型）: {}", e.getMessage());
+            return new ArrayList<>();
         }
     }
 

@@ -1,10 +1,14 @@
 package com.agenthub.ai.sqlchat.service;
 
 import com.agenthub.ai.base.config.ModelConfigProperties;
+import com.agenthub.ai.base.entity.ModelConfigEntity;
+import com.agenthub.ai.base.mapper.ModelConfigMapper;
 import com.agenthub.ai.sqlchat.vo.SqlChatModelCatalogVO;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
 import org.springframework.stereotype.Service;
@@ -68,6 +72,18 @@ public class SqlChatModelCatalogService {
     private final String ollamaBaseUrl;
     private final ObjectMapper json = new ObjectMapper();
 
+    /**
+     * 【新增 2026-12-08】模型配置管理（tb_model_config）只读访问，用于合并用户配置的网络 API 模型。
+     * 为什么用字段注入而不改构造函数：本类有手动 new 的单测（SqlChatModelCatalogServiceTest），
+     * 改构造函数签名会破坏既有测试编译；字段注入下单测环境该字段为 null，合并逻辑自动跳过。
+     * 原代码：无此字段（模型目录只来自 spring.ai.models，tb_model_config 配置的网络 API
+     *       模型永远不会出现在归因分析智能体模型下拉）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    @Autowired(required = false)
+    private ModelConfigMapper modelConfigMapper;
+
     public SqlChatModelCatalogService(ModelConfigProperties props,
                                       ApplicationContext applicationContext,
                                       SqlChatNl2SqlService nl2SqlService,
@@ -101,10 +117,54 @@ public class SqlChatModelCatalogService {
             items.add(item);
         }
 
+        // 【新增 2026-12-08】合并模型配置管理（tb_model_config）中启用的网络 API 模型：
+        // 原代码：目录只来自 spring.ai.models 的 Bean 条目。
+        // 问题：用户在模型配置管理配置的网络 API 模型（model_type=openai/network 且 is_active=1）
+        //       永远不出现在归因分析智能体（/sql-chat → SqlChatView）模型下拉，配置无处选用。
+        // 说明：条目 name=model_name（与 /sqlchat/stream 的 model 参数及
+        //       SqlChatNl2SqlService.resolveModel 的网络模型解析约定一致）；同名去重；
+        //       查询失败只告警不阻断（网络模型缺失时目录行为与原版一致）。
+        appendNetworkConfigs(items);
+
         SqlChatModelCatalogVO vo = new SqlChatModelCatalogVO();
         vo.setModels(items);
         vo.setDefaultModel(pickDefault(items));
         return vo;
+    }
+
+    /**
+     * 【新增 2026-12-08】把 tb_model_config 启用的网络 API 模型追加进目录（见 catalog 注释）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    private void appendNetworkConfigs(List<SqlChatModelCatalogVO.ModelItem> items) {
+        if (modelConfigMapper == null) {
+            return;
+        }
+        try {
+            List<ModelConfigEntity> cfgs = modelConfigMapper.selectList(new LambdaQueryWrapper<ModelConfigEntity>()
+                    .in(ModelConfigEntity::getModelType, "openai", "network")
+                    .eq(ModelConfigEntity::getIsActive, 1)
+                    .isNotNull(ModelConfigEntity::getBaseUrl)
+                    .ne(ModelConfigEntity::getBaseUrl, "")
+                    .isNotNull(ModelConfigEntity::getModelName)
+                    .ne(ModelConfigEntity::getModelName, "")
+                    .orderByAsc(ModelConfigEntity::getId));
+            for (ModelConfigEntity cfg : cfgs) {
+                boolean exists = items.stream().anyMatch(i -> i.getName().equals(cfg.getModelName()));
+                if (exists) {
+                    continue;
+                }
+                SqlChatModelCatalogVO.ModelItem item = new SqlChatModelCatalogVO.ModelItem();
+                item.setName(cfg.getModelName());
+                item.setModel(cfg.getModelName());
+                item.setType("network");
+                item.setTemperature(cfg.getTemperature() == null ? 0.7 : cfg.getTemperature());
+                items.add(item);
+            }
+        } catch (Exception e) {
+            log.warn("合并模型配置管理(tb_model_config)的网络 API 模型失败: {}", e.getMessage());
+        }
     }
 
     // ==================== 判据 ====================

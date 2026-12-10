@@ -3,13 +3,19 @@ package com.agenthub.ai.reverse.agent;
 import com.agenthub.ai.reverse.config.ReverseModelProperties;
 import com.agenthub.ai.reverse.dto.ReverseChatResult;
 import com.agenthub.ai.reverse.dto.ReverseModelInfo;
+import com.agenthub.ai.reverse.entity.NetworkModelConfigEntity;
 import com.agenthub.ai.reverse.entity.ReverseToolCall;
+import com.agenthub.ai.reverse.mapper.NetworkModelConfigMapper;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.ollama.api.OllamaApi;
 import org.springframework.ai.ollama.api.OllamaChatOptions;
+import org.springframework.ai.openai.OpenAiChatModel;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -47,11 +53,20 @@ import java.util.concurrent.ConcurrentHashMap;
  * 都没调用（模型拒答工具或直接输出），{@code insufficientEvidence=true} 供前端提示。
  * 该机制与模型选择无关，任意模型回答均走同一 system prompt 与工具审计。</p>
  *
+ * <p>【新增 2026-12-08】网络 API 支持：从 tb_model_config（server 模型配置管理表，reverse
+ * 自建 NetworkModelConfigMapper 只读映射）读取启用的网络 API 配置（model_type=openai/network
+ * 且 is_active=1 且 base_url 非空），用 OpenAI 兼容模式（baseUrl+apiKey）动态创建
+ * OpenAiChatModel；{@code @Tool} 工具调用由 Spring AI ToolCallingManager 原生支持，实测正常。
+ * 优先级：显式模型名匹配网络配置 → 该配置；未指定模型名且存在启用网络配置 → 默认走网络 API
+ * （listModels 同步把网络条目标为 primary，前端逆向页自动选中）；未命中/未配置 → 回退
+ * 本地 Ollama（行为不变）。OpenAI 兼容 ChatModel 按配置签名（model|baseUrl|apiKey）缓存，
+ * 配置修改后签名变化自动重建。</p>
+ *
  * <p>异常处理：任何环节失败（模型不可达、超时、配置缺失等）都不向上抛异常，
  * 返回友好错误文案 + insufficientEvidence=true，避免 500。</p>
  *
  * @author niezhuangzhuang
- * 更新时间 2026-11-24
+ * 更新时间 2026-12-08
  */
 @Slf4j
 @Service
@@ -101,14 +116,34 @@ public class ReverseAgentService {
     /** 【新增 2026-11-24】spring.ai 模型清单绑定（listModels 以配置为唯一事实来源） */
     private final ReverseModelProperties modelProperties;
 
+    /**
+     * 【新增 2026-12-08】模型网络 API 配置只读访问（tb_model_config，server 模型配置管理的存储）。
+     * 为什么 reverse 自建 Mapper：reverse 是被 server 依赖的独立模块，不能反向 import
+     * server 的 ModelConfigMapper（模块 pom 的 ApiResponse 自建先例同理解耦）。
+     */
+    private final NetworkModelConfigMapper networkConfigMapper;
+
+    /**
+     * 【新增 2026-12-08】网络 API 模型缓存：key=配置签名（model|baseUrl|apiKey）。
+     * 为什么按签名缓存：OpenAiChatModel 构建有固定开销（WebClient 等）；配置在运行期可被
+     * 用户修改，签名缓存保证修改后自动按新配置重建，旧条目自然淘汰（量级为配置修改次数）。
+     */
+    private final ConcurrentHashMap<String, NetworkEntry> networkCache = new ConcurrentHashMap<>();
+
+    /** 【新增 2026-12-08】网络 API 模型缓存条目：ChatClient + 其 ChatModel（options 判断用） */
+    private record NetworkEntry(ChatClient client, ChatModel model) {
+    }
+
     public ReverseAgentService(Map<String, ChatModel> chatModels,
                                ReverseAgentTools reverseAgentTools,
                                OllamaApi ollamaApi,
-                               ReverseModelProperties modelProperties) {
+                               ReverseModelProperties modelProperties,
+                               NetworkModelConfigMapper networkConfigMapper) {
         this.chatModels = chatModels;
         this.reverseAgentTools = reverseAgentTools;
         this.ollamaApi = ollamaApi;
         this.modelProperties = modelProperties;
+        this.networkConfigMapper = networkConfigMapper;
         // 复用 sqlchat 既有接入模式：按 Bean 名 {primary}ChatModel 解析主模型，缺失时回退第一个
         // 【修复 2026-11-24】primary 名与回退名直接取自配置/合法 Bean 名，不再用引用反查 keyOf：
         //   server LLMConfig 把 primary 注册为 resolvable dependency，Spring 注入 Map 时会多出
@@ -166,20 +201,48 @@ public class ReverseAgentService {
 
     /**
      * 【新增 2026-11-24】逆向结构问答（支持指定模型）。
-     * 功能：modelName 空/null=主模型；指定模型未注册或本地 Ollama 无此模型时回退主模型，
-     * 并在回答文案开头说明回退原因；防编造机制（system prompt/工具审计/insufficientEvidence）
-     * 与模型选择无关，任意模型均走同一套。
+     * 功能：modelName 空/null=默认模型（【修改 2026-12-08】有启用的网络 API 配置时默认走
+     * 网络 API，见 resolveClient/resolveNetworkClient；未配置网络 API 时=本地主模型，行为不变）；
+     * 指定模型匹配网络 API 配置 → 用 OpenAI 兼容模式调用；未匹配且未注册或本地 Ollama 无此模型
+     * 时回退主模型，并在回答文案开头说明回退原因；防编造机制（system prompt/工具审计/
+     * insufficientEvidence）与模型选择无关，任意模型均走同一套。
      * 原代码：public ReverseChatResult ask(Long jobId, String question)，固定用主模型。
      * 问题：前端无法选择本地模型（如低温条目/其他已拉取模型），本地多模型能力闲置。
      * @param jobId     逆向作业 ID
      * @param question  用户问题
-     * @param modelName 指定模型名（spring.ai.models[].name），可空
+     * @param modelName 指定模型名（spring.ai.models[].name 或网络 API 配置的 model_name），可空
      * @return 问答结果（model 字段回显实际使用模型）；任何失败都不抛异常
      * @author niezhuangzhuang
-     * 更新时间 2026-11-24
+     * 更新时间 2026-12-08
      */
     public ReverseChatResult ask(Long jobId, String question, String modelName) {
-        List<ReverseToolCall> collected = reverseAgentTools.beginRound();
+        // 【修改 2026-12-08】委托带工具回调的新签名（传 null=无实时回调，行为不变），
+        // 供流式端点 /reverse/chat/stream 复用同一问答链路。
+        // 原代码：直接包含 ask 主体（beginRound() 不带回调）。
+        return ask(jobId, question, modelName, null);
+    }
+
+    /**
+     * 【新增 2026-12-08】逆向结构问答（支持工具调用实时回调，流式端点数据源）。
+     * 功能：与 {@link #ask(Long, String, String)} 完全同一链路（网络 API 优先+回退本地、
+     * 防编造机制、异常兜底），仅新增：每次工具调用完成时实时回调 toolListener，
+     * 供 SSE 端点推送「正在调用某工具」进度事件；回调异常已在 ReverseAgentTools 内吞掉。
+     * 原代码：无此重载（工具调用只能随最终结果一次性返回，无法实时推送进度）。
+     * @param jobId        逆向作业 ID
+     * @param question     用户问题
+     * @param modelName    指定模型名，可空
+     * @param toolListener 工具调用实时回调，可 null
+     * @return 问答结果（与同步版字段一致）；任何失败都不抛异常
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    public ReverseChatResult ask(Long jobId, String question, String modelName,
+                                 java.util.function.Consumer<ReverseToolCall> toolListener) {
+        // 【修改 2026-12-08】beginRound 按需绑定实时回调（null=原行为）
+        // 原代码：List<ReverseToolCall> collected = reverseAgentTools.beginRound();
+        List<ReverseToolCall> collected = toolListener == null
+                ? reverseAgentTools.beginRound()
+                : reverseAgentTools.beginRound(toolListener);
         try {
             if (jobId == null || question == null || question.isBlank()) {
                 return buildResult(collected, "提问失败：请提供逆向作业 ID 与问题内容。", true, null);
@@ -237,6 +300,10 @@ public class ReverseAgentService {
     public List<ReverseModelInfo> listModels() {
         Map<String, Long> ollamaSizes = ollamaSizes();
         List<ReverseModelInfo> result = new ArrayList<>();
+        // 【新增 2026-12-08】启用的网络 API 配置：存在时默认模型改为网络配置（primary 标记迁移到
+        // 网络条目，前端逆向页按 primary&&available 自动选中），本地条目全部不标 primary
+        List<NetworkModelConfigEntity> networkConfigs = activeNetworkConfigs();
+        boolean networkPrimary = !networkConfigs.isEmpty();
         for (ReverseModelProperties.ModelEntry entry : modelProperties.getModels()) {
             String name = entry.getName();
             if (name == null || name.isBlank()
@@ -256,7 +323,19 @@ public class ReverseAgentService {
                 // 远程类型（dashscope/openai）：本地无法比对可用性，标记可用，调用失败由 ask 兜底
                 available = true;
             }
-            result.add(new ReverseModelInfo(model, model.equalsIgnoreCase(primaryName), available, sizeBytes));
+            // 【修改 2026-12-08】primary 标记：网络配置存在时本地条目不再标 primary
+            // 原代码：result.add(new ReverseModelInfo(model, model.equalsIgnoreCase(primaryName), available, sizeBytes));
+            // 问题：模型配置管理配置的网络 API 永远不会成为逆向问答默认模型（前端按 primary&&available
+            //       自动选中），配置后问答仍走本地模型，网络 API 配置不生效。
+            result.add(new ReverseModelInfo(model,
+                    !networkPrimary && model.equalsIgnoreCase(primaryName), available, sizeBytes));
+        }
+        // 【新增 2026-12-08】追加 tb_model_config 启用的网络 API 模型（available 恒 true，
+        // 可用性由 ask 异常兜底；第一条标 primary 作为默认模型）；未配置网络 API 时无追加条目，
+        // 本地 primary 标记与原行为一致（回退场景：删除配置后前端自动选回本地主模型）
+        for (int i = 0; i < networkConfigs.size(); i++) {
+            NetworkModelConfigEntity cfg = networkConfigs.get(i);
+            result.add(new ReverseModelInfo(cfg.getModelName(), i == 0, true, null));
         }
         result.sort(Comparator.comparing(ReverseModelInfo::getName, String.CASE_INSENSITIVE_ORDER));
         return result;
@@ -271,11 +350,20 @@ public class ReverseAgentService {
      * 功能：空/null=主模型；指定模型未注册，或为 Ollama 类型但本地 /api/tags 无此模型
      * （如配置了 qwen27b 但本地未拉取，选了必失败）→ 回退主模型并向 notice 追加说明；
      * ChatClient 按模型名缓存（见 clientCache 注释）。
+     * 【新增 2026-12-08】网络 API 优先：先按模型名匹配 tb_model_config 启用的网络 API 配置
+     * （空模型名=默认取第一条启用配置；显式名=精确或 :latest 归一化匹配），命中则用 OpenAI
+     * 兼容模式创建模型；未命中/未配置网络 API → 走下方原本地流程（行为不变）。
+     * 原代码：直接从 chatModels 按 {name}ChatModel Bean 解析，网络 API 配置无法参与问答。
      * @param modelName 请求的模型名，可空
      * @param notice    回退说明追加到此（空串=未回退）
      * @return 解析结果；无任何已注册模型时返回 null
      */
     private Resolved resolveClient(String modelName, StringBuilder notice) {
+        // 【新增 2026-12-08】tb_model_config 网络 API 配置优先（见方法注释）
+        Resolved network = resolveNetworkClient(modelName);
+        if (network != null) {
+            return network;
+        }
         String requested = requestedName(modelName);
         ChatModel model = chatModels.get(requested + "ChatModel");
         if (model != null && isMissingInOllama(model)) {
@@ -334,6 +422,87 @@ public class ReverseAgentService {
             log.warn("查询 Ollama 模型列表失败（Ollama 类型模型将标记为不可用）: {}", e.getMessage());
             return Map.of();
         }
+    }
+
+    /**
+     * 【新增 2026-12-08】按请求模型名解析网络 API 模型（tb_model_config）。
+     * 功能：空/null=第一条启用配置（默认模型，有网络配置时默认走网络 API）；显式模型名=
+     * model_name 精确或 :latest 归一化匹配；未命中返回 null（调用方回退本地流程）。
+     * 查询条件：model_type ∈ {openai, network} 且 is_active=1 且 base_url 非空，id 升序。
+     * 查询失败不抛异常（返回 null 回退本地），避免配置表异常阻塞问答。
+     */
+    private Resolved resolveNetworkClient(String modelName) {
+        try {
+            NetworkModelConfigEntity cfg = modelName == null || modelName.isBlank()
+                    ? firstActiveNetworkConfig()
+                    : networkConfigByName(modelName.trim());
+            if (cfg == null) {
+                return null;
+            }
+            String key = cfg.getModelName() + "|" + cfg.getBaseUrl() + "|" + cfg.getApiKey();
+            NetworkEntry entry = networkCache.computeIfAbsent(key, k -> {
+                ChatModel model = buildNetworkChatModel(cfg);
+                return new NetworkEntry(ChatClient.builder(model).build(), model);
+            });
+            log.info("逆向问答使用网络 API 模型: {} @ {}", cfg.getModelName(), cfg.getBaseUrl());
+            return new Resolved(entry.client(), entry.model(), cfg.getModelName());
+        } catch (Exception e) {
+            log.warn("解析网络 API 配置失败，回退本地模型: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** 【新增 2026-12-08】第一条启用的网络 API 配置（id 升序，默认模型）；无则 null */
+    private NetworkModelConfigEntity firstActiveNetworkConfig() {
+        List<NetworkModelConfigEntity> list = activeNetworkConfigs();
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** 【新增 2026-12-08】按模型名匹配启用的网络 API 配置（精确或 :latest 归一化）；无则 null */
+    private NetworkModelConfigEntity networkConfigByName(String modelName) {
+        String target = normalizeModelName(modelName);
+        for (NetworkModelConfigEntity cfg : activeNetworkConfigs()) {
+            String cfgName = normalizeModelName(cfg.getModelName());
+            if (cfg.getModelName().equals(modelName) || (!cfgName.isEmpty() && cfgName.equals(target))) {
+                return cfg;
+            }
+        }
+        return null;
+    }
+
+    /** 【新增 2026-12-08】全部启用的网络 API 配置（id 升序）；查询失败返回空列表（回退本地） */
+    private List<NetworkModelConfigEntity> activeNetworkConfigs() {
+        try {
+            return networkConfigMapper.selectList(new LambdaQueryWrapper<NetworkModelConfigEntity>()
+                    .in(NetworkModelConfigEntity::getModelType, "openai", "network")
+                    .eq(NetworkModelConfigEntity::getIsActive, 1)
+                    .isNotNull(NetworkModelConfigEntity::getBaseUrl)
+                    .ne(NetworkModelConfigEntity::getBaseUrl, "")
+                    .isNotNull(NetworkModelConfigEntity::getModelName)
+                    .ne(NetworkModelConfigEntity::getModelName, "")
+                    .orderByAsc(NetworkModelConfigEntity::getId));
+        } catch (Exception e) {
+            log.warn("查询模型网络 API 配置失败（tb_model_config）: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 【新增 2026-12-08】用 OpenAI 兼容模式创建 ChatModel（复用 ChatController.findChatClient
+     * 已验证的动态创建写法：OpenAiApi.builder + OpenAiChatModel.builder + completionsPath）。
+     * baseUrl 直接使用配置值（如 http://localhost:11434/v1），completionsPath 固定
+     * /chat/completions → 实际请求 {baseUrl}/chat/completions；apiKey 为空（本地 Ollama 等
+     * 免密场景）时用 "ollama" 占位（OpenAiApi 要求非空 apiKey 构造请求头）。
+     */
+    private ChatModel buildNetworkChatModel(NetworkModelConfigEntity cfg) {
+        OpenAiApi.Builder apiBuilder = OpenAiApi.builder()
+                .apiKey(cfg.getApiKey() == null || cfg.getApiKey().isBlank() ? "ollama" : cfg.getApiKey())
+                .baseUrl(cfg.getBaseUrl());
+        apiBuilder.completionsPath("/chat/completions");
+        return OpenAiChatModel.builder()
+                .openAiApi(apiBuilder.build())
+                .defaultOptions(OpenAiChatOptions.builder().model(cfg.getModelName()).build())
+                .build();
     }
 
     /** 【新增 2026-11-24】ChatModel Bean 名（{name}ChatModel）转模型名；非该后缀原样返回 */

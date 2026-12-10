@@ -19,7 +19,11 @@ agenthub:
   reverse:
     enabled: true
     image-name: "agent-hub/reverse:latest"
-    work-root: "D:\\agenthub-reverse"          # 与 code-storage-path 分盘
+    # 【2026-12-10】逆向副产物根目录（每作业子目录：解包/反编译源码/类索引 JSON/结构图 HTML/pipeline.log）。
+    # 留空 = {user.home}/.agent-hub/reverse（由 ReverseProperties 代码兜底，Windows 与容器同一套默认值；
+    # 容器内 = /root/.agent-hub/reverse，落在 agenthub-data 持久卷）。刻意放在项目/镜像目录之外，
+    # 项目目录只放代码与 vendor 工具。部署服务器换盘用环境变量 AGENTHUB_REVERSE_WORK_ROOT 覆盖。
+    work-root:
     allowed-source-roots:                      # 部署包只允许在这些目录下
       - "D:\\upload"
     max-concurrent-jobs: 1
@@ -27,7 +31,14 @@ agenthub:
     # 【新增 2026-11-30】B-04 Runner：创建后自动执行 + 流水线脚本（上游 pipeline-python 交付物）
     auto-run: true
     stage-timeout-minutes: 60                  # 单阶段超时（分钟），超时销毁进程树置 FAILED
-    pipeline-script: "D:\\work\\CRM\\reverse-crm\\tools\\run_pipeline.py"
+    # 【改造 2026-12-01】pipeline-script 留空 = 使用项目内置 vendor 工具（开箱即用，无需本地配置）：
+    #   {后端工作目录}/vendor/reverse-pipeline/run_pipeline.py（工具集自包含
+    #   reverse.py/build_index.py/cfr.jar/jadx jar/RENDER 模板）。
+    # 自定义覆盖：非空 = 使用外部工具目录下的 run_pipeline.py（相对路径基于后端工作目录解析），示例：
+    #   pipeline-script: "D:\\my-tools\\reverse-pipeline\\run_pipeline.py"
+    pipeline-script:
+    # 流水线解释器：Windows 开发机用 python；容器内镜像只装 python3，由 Dockerfile 的
+    # AGENTHUB_REVERSE_PYTHON_EXECUTABLE=python3 覆盖（脚本仅用标准库，无需 pip 依赖）。
     python-executable: python
     sandbox:
       memory-mb: 3072

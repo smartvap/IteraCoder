@@ -53,6 +53,17 @@ public class ReverseAgentTools {
     /** 本轮工具调用收集器（key=线程；由 ReverseAgentService.beginRound/endRound 管理） */
     private static final ThreadLocal<List<ReverseToolCall>> ROUND_CALLS = new ThreadLocal<>();
 
+    /**
+     * 【新增 2026-12-08】本轮工具调用实时回调（key=线程；流式端点 /chat/stream 推送
+     * 工具进度事件用）。与 ROUND_CALLS 同线程模型：Spring AI 默认 ToolCallingManager
+     * 在调用线程内同步执行工具方法，ThreadLocal 回调可靠。
+     * 原代码：无此回调（工具调用只在轮次结束后随 ReverseChatResult 一次性返回，
+     *       流式端点无法实时推送「正在调用某工具」进度）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    private static final ThreadLocal<java.util.function.Consumer<ReverseToolCall>> ROUND_LISTENER = new ThreadLocal<>();
+
     private final ReverseJobMapper reverseJobMapper;
     private final ReverseClassMapper reverseClassMapper;
     private final ReverseClassEdgeMapper reverseClassEdgeMapper;
@@ -306,10 +317,30 @@ public class ReverseAgentTools {
     }
 
     /**
+     * 【新增 2026-12-08】开始新一轮问答并绑定工具调用实时回调（流式端点用）。
+     * 功能：每次工具调用完成时（审计记录构建后）实时回调 listener，供 SSE 端点推送
+     * 工具进度事件；回调异常被吞掉（不影响工具执行与收集）。
+     * 原代码：无此重载（beginRound 只绑定收集器，无实时通知能力）。
+     * @param listener 工具调用实时回调，可 null（等价 beginRound()）
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    List<ReverseToolCall> beginRound(java.util.function.Consumer<ReverseToolCall> listener) {
+        ROUND_LISTENER.set(listener);
+        return beginRound();
+    }
+
+    /**
      * 结束本轮问答：解绑收集器（不清理列表内容，ask 仍可读取已收集的记录）。
+     * 【修改 2026-12-08】同时解绑实时回调，避免线程复用时回调泄漏到下一轮。
+     * 原代码：void endRound() { ROUND_CALLS.remove(); }
+     * 问题：新增 ROUND_LISTENER 后若只清收集器，回调会残留到同线程下一轮问答。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
      */
     void endRound() {
         ROUND_CALLS.remove();
+        ROUND_LISTENER.remove();
     }
 
     // ==================== 内部辅助 ====================
@@ -335,6 +366,15 @@ public class ReverseAgentTools {
         List<ReverseToolCall> round = ROUND_CALLS.get();
         if (round != null) {
             round.add(call);
+        }
+        // 【新增 2026-12-08】通知本轮实时回调（流式端点推送工具进度事件）；异常吞掉不影响工具结果
+        java.util.function.Consumer<ReverseToolCall> listener = ROUND_LISTENER.get();
+        if (listener != null) {
+            try {
+                listener.accept(call);
+            } catch (Exception e) {
+                log.warn("工具调用实时回调执行失败: toolName={}", toolName, e);
+            }
         }
     }
 

@@ -1,13 +1,16 @@
 package com.agenthub.ai.sqlchat.service;
 
 import com.agenthub.ai.base.common.ErrorCode;
+import com.agenthub.ai.base.entity.ModelConfigEntity;
 import com.agenthub.ai.base.exception.BusinessException;
+import com.agenthub.ai.base.mapper.ModelConfigMapper;
 import com.agenthub.ai.llmwiki.client.LlmWikiClient;
 import com.agenthub.ai.llmwiki.dto.SearchHitVO;
 import com.agenthub.ai.llmwiki.dto.SearchRequest;
 import com.agenthub.ai.sqlchat.dto.SqlChatStreamRequest;
 import com.agenthub.ai.sqlchat.entity.SqlChatDatasource;
 import com.agenthub.ai.sqlchat.vo.SqlChatSchemaVO;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -16,6 +19,10 @@ import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.ollama.api.OllamaChatOptions;
+import org.springframework.ai.openai.OpenAiChatModel;
+import org.springframework.ai.openai.OpenAiChatOptions;
+import org.springframework.ai.openai.api.OpenAiApi;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -36,6 +43,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1039,6 +1047,22 @@ public class SqlChatNl2SqlService {
     }
 
     /**
+     * 【新增 2026-12-08】模型配置管理（tb_model_config）只读访问 + 网络 API 模型缓存。
+     * 为什么字段注入：本类有手动 new 的单测（SqlChatNl2SqlServiceTest），改构造函数会破坏
+     * 测试编译；字段注入下单测环境为 null，网络解析自动跳过、行为与原版一致。
+     * 缓存 key=配置签名（model|baseUrl|apiKey），配置修改后签名变化自动重建（复用
+     * ReverseAgentService.networkCache 同款策略）。
+     * 原代码：无此字段（网络 API 模型名解析不到 Bean，被静默回退默认模型）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    @Autowired(required = false)
+    private ModelConfigMapper modelConfigMapper;
+
+    /** 【新增 2026-12-08】网络 API 模型缓存：key=配置签名（model|baseUrl|apiKey） */
+    private final ConcurrentHashMap<String, ChatModel> networkModelCache = new ConcurrentHashMap<>();
+
+    /**
      * 按 Bean 名解析模型。
      *
      * <p>顺序：请求指定的 Bean 名 → {@code sqlchat.model} → {@code spring.ai.primary} → 任意一个。</p>
@@ -1049,12 +1073,26 @@ public class SqlChatNl2SqlService {
      * 自己的低温度模型条目，而不必去改全局的 {@code spring.ai.primary}。</p>
      *
      * <p>包级可见是为了单测能直接钉住整条链路（前端下拉现在给的就是 Bean 名）。</p>
+     *
+     * <p>【新增 2026-12-08】网络 API 模型解析：请求名不是已注册 Bean 名时，先按模型名匹配
+     * tb_model_config 启用的网络 API 配置（model_type ∈ {openai, network} 且 is_active=1 且
+     * base_url 非空，精确或 :latest 归一化匹配），命中则用 OpenAI 兼容模式动态创建模型
+     * （走配置的 baseUrl/apiKey）；未命中才走原回退链路。
+     * 原代码：requested 匹配不到 Bean 名直接 log.debug 后回退，网络模型被静默换成默认模型。
+     * 问题：模型配置管理配置的网络 API 模型在归因分析智能体选了也无效（静默回退）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
      */
     ChatModel resolveModel(String requested) {
         if (requested != null && !requested.isBlank()) {
             ChatModel m = chatModels.get(requested + "ChatModel");
             if (m != null) {
                 return m;
+            }
+            // 【新增 2026-12-08】Bean 未命中 → 尝试网络 API 配置匹配（见方法注释）
+            ChatModel network = resolveNetworkModel(requested);
+            if (network != null) {
+                return network;
             }
             log.debug("ChatSQL 请求的模型 '{}' 不是已注册的 Bean 名，按配置回退", requested);
         }
@@ -1074,6 +1112,68 @@ public class SqlChatNl2SqlService {
         return chatModels.values().stream().findFirst()
                 .orElseThrow(() -> new BusinessException(ErrorCode.MODEL_ERROR,
                         "没有可用的 ChatModel，请检查 spring.ai.models 配置"));
+    }
+
+    /**
+     * 【新增 2026-12-08】按模型名匹配 tb_model_config 启用的网络 API 配置并解析 ChatModel。
+     * 匹配规则与 ReverseAgentService 一致：model_name 精确或 :latest 归一化相等；
+     * 查询失败/未命中返回 null（调用方回退原链路），不抛异常阻塞问答。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    private ChatModel resolveNetworkModel(String requested) {
+        if (modelConfigMapper == null || requested == null || requested.isBlank()) {
+            return null;
+        }
+        try {
+            List<ModelConfigEntity> cfgs = modelConfigMapper.selectList(new LambdaQueryWrapper<ModelConfigEntity>()
+                    .in(ModelConfigEntity::getModelType, "openai", "network")
+                    .eq(ModelConfigEntity::getIsActive, 1)
+                    .isNotNull(ModelConfigEntity::getBaseUrl)
+                    .ne(ModelConfigEntity::getBaseUrl, "")
+                    .isNotNull(ModelConfigEntity::getModelName)
+                    .ne(ModelConfigEntity::getModelName, "")
+                    .orderByAsc(ModelConfigEntity::getId));
+            String target = normalizeNetworkName(requested);
+            ModelConfigEntity hit = cfgs.stream()
+                    .filter(c -> c.getModelName().equals(requested)
+                            || normalizeNetworkName(c.getModelName()).equals(target))
+                    .findFirst()
+                    .orElse(null);
+            if (hit == null) {
+                return null;
+            }
+            String key = hit.getModelName() + "|" + hit.getBaseUrl() + "|" + hit.getApiKey();
+            ChatModel model = networkModelCache.computeIfAbsent(key, k -> buildNetworkModel(hit));
+            log.info("ChatSQL 使用网络 API 模型: {} @ {}", hit.getModelName(), hit.getBaseUrl());
+            return model;
+        } catch (Exception e) {
+            log.warn("解析网络 API 配置失败（tb_model_config），回退本地模型: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** 【新增 2026-12-08】网络模型名归一化：去空白、小写、去 :latest 后缀 */
+    private static String normalizeNetworkName(String name) {
+        return name == null ? "" : name.trim().toLowerCase(Locale.ROOT).replaceAll(":latest$", "");
+    }
+
+    /**
+     * 【新增 2026-12-08】用 OpenAI 兼容模式创建 ChatModel（复用 ReverseAgentService
+     * .buildNetworkChatModel 已验证写法：baseUrl 直接用配置值，completionsPath 固定
+     * /chat/completions；apiKey 为空时用 "ollama" 占位满足 OpenAiApi 非空要求）。
+     * @author niezhuangzhuang
+     * 更新时间 2026-12-08
+     */
+    private ChatModel buildNetworkModel(ModelConfigEntity cfg) {
+        OpenAiApi.Builder apiBuilder = OpenAiApi.builder()
+                .apiKey(cfg.getApiKey() == null || cfg.getApiKey().isBlank() ? "ollama" : cfg.getApiKey())
+                .baseUrl(cfg.getBaseUrl());
+        apiBuilder.completionsPath("/chat/completions");
+        return OpenAiChatModel.builder()
+                .openAiApi(apiBuilder.build())
+                .defaultOptions(OpenAiChatOptions.builder().model(cfg.getModelName()).build())
+                .build();
     }
 
     private String text(ChatResponse resp) {

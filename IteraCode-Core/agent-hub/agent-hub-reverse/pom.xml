@@ -51,11 +51,33 @@
             <artifactId>spring-ai-starter-model-ollama</artifactId>
         </dependency>
 
+        <!-- 【新增 2026-12-08】OpenAI 兼容模型接入：逆向问答支持 tb_model_config 网络 API 配置
+             （OpenAiApi + OpenAiChatModel 动态创建，工具调用由 Spring AI ToolCallingManager 原生支持）。
+             版本由父 pom spring-ai-bom 统一管理；server 模块已依赖同一 artifact，最终运行时 classpath 不变，
+             本依赖仅为 reverse 模块编译期可见。
+             @author niezhuangzhuang 更新时间 2026-12-08 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-openai</artifactId>
+        </dependency>
+
         <!-- Lombok（版本由 spring-boot BOM 管理），仅编译期 -->
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <optional>true</optional>
+        </dependency>
+
+        <!-- 单元测试依赖（JUnit5 + AssertJ，版本由 spring-boot BOM 管理） -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 

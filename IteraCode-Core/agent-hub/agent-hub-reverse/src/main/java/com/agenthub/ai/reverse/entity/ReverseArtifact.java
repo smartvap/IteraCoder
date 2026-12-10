@@ -1,6 +1,7 @@
 package com.agenthub.ai.reverse.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.AllArgsConstructor;
@@ -37,4 +38,16 @@ public class ReverseArtifact {
     private String sha256;
 
     private Long bytes;
+
+    /**
+     * 【新增 2026-12-01】是否允许 iframe 在线预览（按 kind 计算，不入库）。
+     * 原代码：实体无此字段，GET /jobs/{id}/artifacts 响应缺 previewable，
+     * 问题：前端 ReverseGraphView 按 artifacts.filter(a => a.previewable) 过滤可预览产物，
+     *       字段恒缺失导致结构图页恒显示「暂无可预览的结构图」（作业 31 实测
+     *       HTML_STANDALONE 产物存在却无法预览）。现由 ReverseJobService.artifacts()
+     *       按 {@link ArtifactKind#isPreviewable()} 回填。
+     * 更新时间 2026-12-01
+     */
+    @TableField(exist = false)
+    private Boolean previewable;
 }
